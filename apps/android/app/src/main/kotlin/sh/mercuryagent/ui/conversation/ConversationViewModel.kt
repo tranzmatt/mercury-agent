@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import sh.mercuryagent.core.ServerEvent
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +26,8 @@ import sh.mercuryagent.core.ChatThread
 import sh.mercuryagent.core.MediaAvailability
 import sh.mercuryagent.core.MediaIntent
 import sh.mercuryagent.core.MercuryClient
+import sh.mercuryagent.core.permissionMode
+import sh.mercuryagent.core.setPermissionMode
 import sh.mercuryagent.core.OutgoingAttachment
 import sh.mercuryagent.core.SentAttachment
 import sh.mercuryagent.core.Suggestion
@@ -99,6 +102,13 @@ class ConversationViewModel(
   val attachments = MutableStateFlow<List<OutgoingAttachment>>(emptyList())
   val composer = MutableStateFlow(ComposerState())
   val welcome = MutableStateFlow(WelcomeState())
+  /** The owner's go-ahead for a change an older Mercury gates (Allow All). */
+  val gate = sh.mercuryagent.ui.more.OwnerGate(client)
+  /** Ask Me / Allow All: the model sheet's Permissions and the indicator by the model pill. */
+  val permissions = sh.mercuryagent.core.PermissionSwitch(
+    load = { client.permissionMode() },
+    save = { m -> gate.run { approval -> client.setPermissionMode(m, approval) } },
+  )
   /** Set while a voice call runs in this conversation: what's sent is said on that call. */
   var callId: String? = null
   /** A voice call listens for each turn's end (with its reply, when there was one). */
@@ -159,7 +169,22 @@ class ConversationViewModel(
     }
   }
 
+  /**
+   * Re-read the chat and its running turn: a reply that finished while nobody watched (the app in
+   * the background, the screen locked, the stream dropped) and whether a turn still runs or waits.
+   */
+  private suspend fun resync() {
+    val id = id ?: return
+    val t = try { client.thread(id) } catch (e: Exception) { if (e is CancellationException) throw e; return }
+    if (this.id != id) return
+    _ui.update { it.withMessages(t.messages).copy(title = t.displayTitle, savedAt = t.savedAt, queued = null) }
+    catchUp(id)
+  }
+
   fun handle(event: String, raw: String) {
+    if (event == ServerEvent.RECONNECTED) { viewModelScope.launch { resync() }; return }
+    // The runtime's live status: Ask Me / Allow All changed anywhere (Desktop, a terminal, a phone).
+    if (event == "status") permissions.applyStatus(raw)
     val r = ConversationEvents.reduce(_ui.value, event, raw)
     _ui.value = r.state
     if (r.changed) onChange()
@@ -394,6 +419,12 @@ class ConversationViewModel(
     }
   }
 
+  /** Reads Ask Me / Allow All again (the screen appeared, or the app came back). */
+  fun refreshPermissions() { viewModelScope.launch { permissions.refresh() } }
+
+  /** Ask Me or Allow All, at once; put back with a message when Mercury refuses. */
+  fun setPermission(mode: sh.mercuryagent.core.PermissionMode) { viewModelScope.launch { permissions.set(mode) } }
+
   /** The model's efforts and which media this Mercury can make, for the composer's sheet. */
   suspend fun loadComposerInfo() {
     val m = runCatching { client.chatModel(id) }.getOrNull()
@@ -464,8 +495,12 @@ class ConversationViewModel(
 
   /** The screen came into view or left it: the list marks the chat read. */
   fun setOnScreen(visible: Boolean) {
+    val back = visible && !onScreen && _ui.value.loaded
     onScreen = visible
     id?.let { onSeen(it, visible) }
+    // Back from another app or a locked screen: the stream may have died quietly and the reply may
+    // have finished meanwhile, so connect again and re-read the chat.
+    if (back && id != null) { listen(); viewModelScope.launch { resync() } }
   }
 
   /**

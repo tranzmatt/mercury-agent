@@ -365,6 +365,7 @@
   - **Hardening**: file endpoints follow symlinks and refuse Mercury's credentials always and keys/shell start-up files for remote callers; Mercury's own file and shell tools can't touch its login files; sign-in is limited per client on both endpoints (this computer never locked out), bcrypt is async with no username timing signal; sessions are stored hashed and cookies are `Secure` over https; cookie-authenticated changes need a same-origin Origin; nosniff/Referrer-Policy everywhere and `frame-ancestors 'none'` on pages; 64 KB body limit on sign-in; generic 500s; the provider check never sends the saved key to a different base URL; Discord and Slack approval buttons check who clicked.
   - **Owner tools**: `/server` (terminal chat; also Mercury Desktop and attached terminals on this computer), `mercury server` (through the running Mercury when it's up, directly otherwise), `mercury doctor --security` and a one-line summary on every doctor run, the security log `~/.mercury/security/audit.jsonl`, and `/api/security/*`. Feature flag `security.remote`.
 - **Consequence**: Through a tunnel, a remote device can do what the owner does in chat (subject to the permission mode), but it can't escalate, persist past revocation, or read secrets without the owner saying yes on a device they hold. Pairing a new device takes one tap. Known limits: a proxy that adds no forwarding header and rewrites Host to localhost looks local (the attach token still guards the most sensitive operations, and the docs/security check say to configure forwarding headers); an IP allow-list needs a tunnel that passes the client address; Ask Me prompts are answered by whoever is using the session, so a paired device is trusted like the owner while paired. Follow-ups: a Security section in Mercury Desktop's settings, QR pairing, per-device scopes (read-only devices), and the full remote-access docs.
+- **Amendment (2026-11-22): device tokens only, unless the owner says otherwise.** Password sign-in from other devices is off by default (`remote.json` `passwordSignIn: false`). While it's off, `POST /api/auth/token` and the browser `POST /api/auth/login` refuse any caller that isn't this computer with 403 (`code: password_sign_in_off`) and a message saying how to make a token, before the password is even checked (no guessing, no lockout counting). Devices connect with a token made on this computer (`/server token <name>`, `mercury devices add`, `POST /api/security/devices`). The owner turns password sign-in back on with `/server password on` (or the `/server` menu, or `PUT /api/security/remote { passwordSignIn: true }`); it then works as before, with each new device approved. On this computer the password still works. Devices and browser sessions already signed in keep working. The apps lead with "Connect with a device token"; password sign-in is the second choice.
 
 ## ADR-036: One signed update manifest; updates that never leave you broken and never nag
 
@@ -740,3 +741,189 @@
   - The pasted address carries a one-time code through the chat's servers. It expires in minutes, is consumed at once, and is useless without the client secret, which stays on the computer.
   - Connect reads the sign-in URL gws prints. A gws the owner installed that prints it differently falls back to running `gws auth login` by hand.
   - Follow-ups: OAuth for Mercury's MCP client, which unlocks Google's hosted servers, typed Google tools with approval previews, and a connect button in the dashboard.
+
+## ADR-046: Mercury rings and notifies the owner's phone over the app's live connection only
+
+- **Context**: WhatsApp's `call_owner` lets Mercury ring the owner ("call me at 9pm", or when something goes wrong), but only through WhatsApp. The owner wants the same from the Mercury app on iOS and Android: a real incoming call, and notifications, with no friction. The server didn't know which paired device is which phone, or whether it is connected. The owner chose no cloud-hosted relay and no new background or foreground service: Mercury reaches the phone only over the app's own live connection to the owner's Mercury.
+- **Decision**: reach the phone only while the Mercury app is running and connected.
+  - **Registry.** A phone registers itself after pairing (`PUT /api/devices/me/reach`: platform, app version, ring and notify switches, capabilities). This is stored on its own device record in `devices.json`, only that device can change it, and changes are audited (`device.reach`). No push tokens or keys exist. Live presence is the activity stream (`/api/chat/activity`) a paired device has open right now (`src/reach/presence.ts`).
+  - **Events.** Mercury sends `ring` `{ id, caller, reason, urgency, expiresAt }`, `ring_end` `{ id, outcome }` and `notify` `{ id, title, body, kind, urgency, threadId?, silent }` on that stream. Apps de-duplicate by id, because each app can have more than one stream open.
+  - **Calls** (`src/reach/service.ts`, the agent's core `call_owner`):
+    - The owner's settings apply first. Calls off, below the urgency threshold, in quiet hours (only `critical` rings through) or over the calls-per-hour limit (4) each become a notification instead.
+    - Every live phone that is set to ring rings for 45 s. The first answer stops the others.
+    - With no live phone or no answer, WhatsApp's `call_owner` is tried when that plugin runs.
+    - Still no answer: one retry after 5 minutes. The core "phone" scheduler reuses `call-schedule.ts` semantics, so "call me at 9pm" (`schedule_call`, `/call`) targets the app once a phone is paired, and WhatsApp keeps its own scheduler. After that, a missed-call note is left and a message goes to the owner's messaging channel.
+    - A decline is the owner's answer: no retry, just the note.
+  - **Phones report each ring** (`POST /api/devices/me/ring/:id`, only a phone the ring went to). Answering starts the existing live voice call with `{ callInviteId }`. The server takes the reason from its own record of the ring and adds WhatsApp's opener ("You called the owner and they answered. Why you called: …") after the unchanged instructions.
+  - **Notifications** (`notify_owner`) go to live phones that want them, silently in quiet hours. With no live phone they wait, and `high` urgency also goes to the messaging channel. Anything missed is kept in `~/.mercury/reach/missed.json`. The app fetches it when it comes to the foreground and acknowledges it, which clears it for every phone.
+  - **"Call when something's wrong"** triggers are owner settings, with these defaults:
+    - a bot that needs you: notify;
+    - a bot's own failure report: off;
+    - a background task of 10 minutes or more that failed or timed out: notify.
+    - No trigger calls by default.
+  - **Security (ADR-044).**
+    - `call_owner` and `notify_owner` are outbound sinks. After untrusted content in the turn, they need the owner's explicit yes even under Allow All, so read content alone can't make Mercury ring.
+    - A scheduled run may use them unattended unless what it read carried instructions to an AI.
+    - `schedule_call` and `cancel_scheduled_call` are now control tools.
+    - Everything is rate-limited, and only the owner is ever reached.
+  - **iOS:** a `ring` is reported to CallKit as an incoming call (`reportNewIncomingCall`), even in the foreground. Answering it makes it the call: the voice call adopts that CallKit call instead of starting an outgoing one. No PushKit and no push entitlement, so the default build still signs with a free team.
+  - **Android:**
+    - A `ring` becomes a core-telecom self-managed incoming call with a CallStyle notification (ringtone, vibration, Answer and Decline).
+    - A full-screen incoming-call screen shows over the lock screen. On Android 14+ this needs the owner's one-time full-screen-intent permission, which the app links to.
+    - Answering hands over to the normal outgoing voice call.
+    - "Stay connected" is unchanged and nothing new runs in the background.
+  - **Settings → Calls from Mercury** in both apps: ring this phone, notifications, calls on or off, quiet hours, test ring.
+- **Consequences**:
+  - Calls and notifications reach a phone only while the app is open or still alive in the background. On iOS that is seconds to minutes after leaving the app (longer during a call or audio). On Android it is while the process and its activity stream live: on screen, while a chat works, or with "Stay connected" on.
+  - Otherwise WhatsApp (when linked) and the owner's messaging channel carry the call or message, and the app shows a missed call next time it opens.
+  - Nothing passes through a third party, and nothing new holds a token for the phone.
+
+## ADR-047: Bots decide permission asks themselves: reversible goes ahead, irreversible is refused
+
+- **Status**: Accepted (2026-11-21)
+- **Context**: Bots run unattended. When a bot needed something outside its grants (a command, a file outside its folders, a privileged action after reading web content), the run asked the owner and waited up to `bots.approvalWaitMinutes` (default 10), then took silence as a no. The owner is rarely there, so runs stalled for minutes and then failed anyway.
+- **Decision**:
+  - **Auto mode is the default** (`bots.approvals: auto`, per bot `autonomy.approvals`). An ask is decided at once by `src/bots/auto-approve.ts`, and the run never waits.
+  - **The rule is reversibility.**
+    - What can be undone goes ahead: reading ordinary files, writing files, everyday commands, and posting or sending through tools whose result can be deleted.
+    - An existing file is copied to `bots/<id>/backups/<time>/` before it is overwritten, by a write or a `>`/`mv`/`cp` onto it. Backups are kept 14 days. Files over 50 MB can't be backed up, so overwriting them is refused.
+  - **What can't be undone is refused**:
+    - deleting (`rm`, `find -delete`, `delete`/`destroy`/`prune`/`drop` subcommands, `DROP TABLE`, HTTP `DELETE`);
+    - force-pushing, `git reset --hard`, `git clean`, and discarding changes;
+    - publishing packages and sending email;
+    - killing processes, `sudo`, and running downloaded or `eval`'d code;
+    - inline interpreter code that deletes or spawns commands;
+    - reading or writing credentials, and writing system or login files.
+  - **What auto mode doesn't recognise is refused.**
+  - **ADR-044 still holds.** After untrusted content, an action goes ahead only when no hidden instructions were found and no data would leave in an address or command. `install_skill`, `approve_*` and `forget_memory` are always refused.
+  - **Decisions are per call.** Nothing is written to `permissions.yaml`. Each decision appears in the bot's activity and in the audit log (`bot.auto.allowed` / `bot.auto.refused`).
+  - **The global blocked list, the permission tier's tool gate and the injection scanner still run first.** Auto mode only answers what would have asked.
+  - **`approvals: ask` keeps the old behaviour.**
+- **Consequences**:
+  - Bots no longer wait on the owner.
+  - A refused action is reported in the run instead of stalling it, and the bot's rules tell it not to look for workarounds.
+  - The classifier is conservative: a false refusal costs a step, a false approval could cost data. Unknown requests and every MCP call remain refused.
+
+### ADR-040 amendment (2026-11-21): built-in skills may ship their own files, and install heavy dependencies on first use
+
+- **Built-in skills with files.** A built-in skill can now ship scripts and references. They live in `src/skills/bundled/<name>/`, are compiled into the bundle by `scripts/gen-bundled-skills.cjs` (`npm run skills:bundle`; a test fails when it's stale), and are installed once, like the other defaults.
+- **Safe upgrades.** `.bundled.json` in the skill folder records what Mercury wrote. A later version upgrades only files the owner never edited, and puts back files that went missing. A skill the owner deleted stays deleted.
+- **First: `any-to-pdf`.** It wraps lovstudio/any2pdf (MIT, vendored unchanged at a92111d, audited: no exec, network only for emoji and the document's own images) with a launcher that accepts Markdown, text, Word, HTML, CSV, code and images. It adds about 27 KB gzipped to the package.
+- **Dependencies install on first use** into `~/.mercury/cache/any2pdf/pyXY` with `pip --target`, never into the system Python:
+  - reportlab (about 20 MB with Pillow) on the first run;
+  - mammoth or markdownify (under 1 MB) only for Word or HTML input;
+  - matplotlib (about 100 MB) only for display formulas. It is optional: without it, formulas render as text.
+- **An exception to "Mercury's own tools only".** This skill needs Python 3.8+. Without Python it falls back to the `documents` skill.
+
+## ADR-048: Owner tasks: Mercury hands the owner what only a human can do, and waits
+
+- **Status**: Accepted (2026-11-21)
+- **Context**: Some steps only the owner can do: reading a CAPTCHA, giving a one-time or 2FA code, finishing a step on a website. `ask_user` offered only multiple choice in the current chat, with no image, no typed answer and no way to reach a phone. The CAPTCHA plugin needed a last-resort human fallback, and that need is not CAPTCHA-specific.
+- **Decision**:
+  - **A core primitive, not a plugin feature.** `src/security/owner-tasks.ts` holds the task: title, prompt, who asks, an optional link, an image or audio clip (≤ 5 MB, saved to `~/.mercury/owner-tasks/`), and a five-letter code. It returns the answer, a decline, a cancel (when the asker stops), or a timeout. It never returns a guess.
+  - **Delivery reuses the approval paths** (`wireOwnerTasks` in agent.ts). Each task goes to:
+    - every connected messaging channel, as text with the media attached;
+    - the terminal, with a path to open the media;
+    - every app (`owner_task` event);
+    - the phones, as a notification through reach (ADR-046).
+  - **Answers.** The owner answers with `<code> <answer>` or `decline <code>` in a chat (admins only), `/answer …` in the terminal, or `POST /api/owner/tasks/:id` from an app. The first answer wins, and every answer is audited (`owner.task`).
+  - **Who can ask.**
+    - **The model:** through the `ask_owner` tool (image or audio file, link, `text` or `done` answer, 1–30 minutes).
+    - **Plugins:** through `ctx.owner.ask` (Plugin API 1.3, behind `permissions.askOwner`, shown before install).
+    - **Never:** bots, which are unattended, or chat members, so a member's message can't send the owner a request for a code.
+  - **Plugins can also use the owner's own models**, through `ctx.models.lookAt` (behind `permissions.useModels`). It works with whatever providers are set up, default first in Mercury's fallback order, skipping models that can't see images. The plugin never sees a key.
+  - **Every task message warns never to send a password or bank PIN this way.**
+- **Consequences**:
+  - **One owner-in-the-loop path for CAPTCHAs, codes and manual steps**, on every device the owner uses.
+  - **Out-of-process plugins** don't get `owner.ask` or `models.lookAt` yet; that needs a host JSON-RPC method.
+  - **Desktop and the phone apps** receive `owner_task` events and the API. Their answer screens come next; until then, the owner answers from a chat or the terminal.
+
+## ADR-049: Pairing a phone with a code the owner shows — showing it is the approval
+
+- **Context**: Issue #311. ADR-035 listed QR pairing as a follow-up, and the iOS and Android apps shipped in 1.5.3. Connecting a phone took two hard steps:
+  - **An address.** Mercury binds `127.0.0.1`, so a phone needs a tunnel, and the apps refuse plain `http://` outside the local network: iOS through `NSAllowsLocalNetworking`, Android through `LocalNetwork.allowsCleartext`.
+  - **A token.** Either sign in with the password and wait for the owner to approve a 5-character code, or copy a 77-character `mdt_…` token by hand. Since 1.5.5, password sign-in from other devices is off by default (ADR-035's amendment), so copying a token became the default way in.
+
+  People gave up at the address.
+- **Decision**:
+  - **A new approval path: a code the owner shows.** Only `POST /api/security/pair` makes one, and it works only on this computer (ADR-035): the attach token, never through a tunnel. The phone uses it at the public `POST /api/auth/pair`. Holding the code is the owner's approval, so no second question follows. The phone gets the same device token as `/api/auth/token`.
+  - **The code** (`src/security/pair-codes.ts`):
+    - 25 characters from Crockford base32 via `crypto.randomInt`, which is 125 bits, shown as five groups of five. Typed input ignores case, spaces and dashes, and reads `O` as `0` and `I`/`L` as `1`.
+    - Only its SHA-256 is kept, in memory, so a restart ends it. It's compared in constant time, against a random decoy when no code exists.
+    - One code at a time: a new one replaces the old. It works once and ends after 5 minutes.
+    - The security log records `pair.code.created`, `pair.code.redeemed` (device name, platform, IP) and `pair.code.expired` (unused, replaced or cancelled).
+  - **Using the code.** `POST /api/auth/pair { code, deviceName, platform }` answers `{ token, device, apiVersion, features }`.
+    - The guard still applies the remote-access switch and `allowIps` first.
+    - It doesn't depend on `passwordSignIn`: using a code isn't password sign-in, so pairing works while password sign-in is off.
+    - It has its own per-client limiter, separate from sign-in: 10 failures in 15 minutes lock the client out for 15 minutes.
+    - A wrong, used or expired code always gets the same 401.
+    - The device limit is checked after the code matches and before it's used up, so a 409 leaves the code valid.
+    - Matching, creating the device and using the code run without an `await` between them, so one code can't pair twice.
+    - Feature flag `auth.pairCode`.
+  - **The QR** holds `mercury://pair?u=<origin>&c=<code>`, with `:` and `/` left unescaped in `u` to keep it short. It never holds a token.
+    - Terminals: half-block characters in white on black with a 2-module border, and the address and code above it. A long Tailscale name gives 41×21 characters, so it fits 80×24.
+    - Mercury Desktop: an SVG the runtime renders. Both use the QR encoder Mercury already ships in `qrcode-terminal`.
+  - **The address** (`src/security/tunnel.ts`), first found:
+    1. One the owner gives.
+    2. Tailscale Serve over HTTPS. Mercury reads `tailscale status --json --peers=false` and `tailscale serve status --json`, which only talk to the local Tailscale service, and takes a `Web` entry whose `/` handler proxies to Mercury's port. A 2-second timeout, a 30-second cache, and nothing at all when Tailscale is missing or stopped.
+    3. `web.publicUrl`.
+
+    It's reduced to an origin. Refused: anything not http(s), loopback addresses, and plain http to a host outside the phone apps' local-network rule, which is ported exactly.
+
+    An address on this computer itself (one of its own IP addresses, Tailscale's included, or its name or `name.local`) must have something listening there. Mercury only listens on `127.0.0.1`, so it opens a TCP connection to that address and port, with a 0.8 s limit, and refuses the address (`loopback`) if nothing answers. A proxy listening there is accepted. Addresses on other machines aren't probed.
+  - **The owner's screens.** `mercury server pair [address]`, `/server pair` and the `/server` menu, Mercury Desktop's `/server` window (1.5.5), and its Settings → Paired devices → Pair a phone.
+    - `/api/security/pair` (this computer only): POST makes a code and answers with the code, link and SVG, or 409 with a reason (`remote-off`, `limit`, `none`, `insecure`, `loopback`, `invalid`). `GET /:id` waits up to 25 s for the outcome. DELETE cancels.
+    - The screens wait for the outcome and change to "✓ Paired with …". Cancelling ends the code.
+    - If remote access is off, the command offers to turn it on.
+    - When no address is found, or the one given is refused, the terminal screens ask for one with 1.5.5's typed input (up to 5 tries; Esc stops). Screens that can't take typing show the reason only.
+    - In Mercury Desktop's chat, `/server pair [address]` opens the `/server` window straight on pairing. In `mercury attach`, the screen is posted as a message and the outcome follows.
+  - **`mercury doctor --security`.**
+    - `request-origin.ts` records each request's scheme, from `X-Forwarded-Proto`, `Forwarded` or `CF-Visitor`. A Tailscale request without a proto header counts as plain http, since Serve sets it only over TLS. It also records the tunnel: Tailscale, Funnel, Cloudflare or another proxy.
+    - The middleware keeps the last plain-http request from a public address.
+    - New findings: plain http from the internet (risk); no tunnel reaches Mercury (warn with paired devices, info without); Tailscale Serve without HTTPS or with MagicDNS/HTTPS Certificates off (warn); devices paired while remote access is off (info); the HTTPS address that works (ok).
+    - Doctor asks the running Mercury first, because only it has seen remote requests. It contacts nothing but that Mercury and the local Tailscale service.
+- **Alternatives considered**:
+  - **Sending "paired" on the `owner_approval` event stream:** Mercury Desktop listens to it, but `mercury server` doesn't. One long-poll serves both.
+  - **An https link the apps open (universal or app links):** needs association files on a domain we control, which each Mercury's own address can't serve. A later option is a link on mercuryagent.sh that carries the data in the URL fragment, which never reaches the site.
+  - **A short numeric code:** easy to type, but only safe with a global attempt limit that ends the code, and that would let anyone cancel the owner's code by guessing. At 125 bits, guessing is pointless without one.
+  - **Keeping codes on disk:** they would survive a restart, but it puts a secret at rest for a 5-minute window.
+  - **Probing the tunnel address from this computer:** `/api/health` answers 404 to anonymous remote callers, so a probe can't prove it reached this Mercury. Tailscale's proxy target and recent HTTPS requests say so instead.
+  - **Warning about "no tunnel" whenever remote access is on:** remote access is on by default, so it would nag every owner who never uses it.
+- **Consequence**: A phone pairs in one scan, and the owner sees which device paired. Phones never get an address they'd refuse, and the security check says how other devices reach Mercury. Known limits:
+  - Whoever sees the QR within its 5 minutes can pair once. The owner sees it and can revoke the device.
+  - In `mercury attach` the code stays in the transcript. It's dead after use or after 5 minutes.
+  - The `/server` menu inside the terminal chat needs about 30 rows to show the whole QR; `mercury server pair` fits 80×24.
+  - A hung `tailscale` command can hold a security check for up to 4 s. The answer is cached for 30 s.
+  - Tailscale Services (`svc:` names) aren't read.
+  - On Windows a closed port isn't refused at once, so checking an address on this computer where nothing listens takes the full 0.8 s.
+  - A name the home network resolves to this computer by another route, such as a router's DNS name, isn't recognised as this computer, so it isn't checked.
+  - Scheme detection trusts proxy headers, so a misconfigured proxy can make the plain-http finding wrong.
+  - Follow-ups: Scan to connect in the phone apps, and an https pairing link on mercuryagent.sh.
+
+## ADR-050: No password — devices connect with a pairing code or a device token
+
+- **Status:** accepted, 2026-11-28.
+- **Context:** a password is the one credential anyone online can try. Many owners never change it or choose a weak one, and a reachable Mercury is then a few guesses from being taken. Device tokens and pairing codes are long and random, and are made only on the computer Mercury runs on.
+- **Decision:** Mercury has no password.
+  - Phones and Desktop elsewhere connect with a QR pairing code (`/server pair`, ADR-049) or a device token (`/server token <name>`). The phone apps have one fallback, "Enter a code or token".
+  - A browser on this computer opens the dashboard with `mercury web` (or Desktop's "Open in browser"): `GET /login/once?c=…`, which works once, for 5 minutes, and only from this computer. It gives the browser a session cookie.
+  - A browser elsewhere signs in on `/login` with a device token (`POST /api/auth/login { token }`), rate-limited per address and refused from another site. The token itself becomes the cookie, so revoking the device signs the browser out.
+  - `POST /api/auth/token`, `/api/auth/token/pending`, `/api/auth/password` and `/api/auth/username` answer 410 `password_removed`. The `passwordSignIn` setting and `/server password` are gone. `mercury web-reset-password` only explains the change.
+  - On start, Mercury deletes `~/.mercury/web-config.json`, the old password hash.
+- **Consequences:**
+  - Older phone and Desktop builds that only sign in with a password can no longer connect; they need a device token or an update.
+  - Browser sessions made before the upgrade stay valid until they expire (7 days), or until the owner signs everything out.
+  - `mercury web` needs Mercury running, and only a browser on this computer can use its link.
+
+## ADR-051: Alerts go to ntfy, natively — the phone is not a chat
+
+- **Context**: `alertOwner()` (`bot-manager.ts`) fires on permanent failure, budget pause, per-turn limit, crash and routine cooldown, and `agent.ts` routes it through `getNotificationChannel()` (`channels/registry.ts`). That list is chat channels only — signal, telegram, discord, slack, whatsapp, then CLI, and the CLI is deliberately excluded so an alert cannot leak into the main session. An instance with no remote channel enabled silently keeps its alerts in the bot's own thread. Enabling Discord to fix that needs a bot token, a guild, an admin role and a pairing dance, and it puts bot alerts inside a conversation.
+- **Decision**: A native `ntfy` channel: `NTFY_ENABLED`, `NTFY_URL`, `NTFY_TOPIC`, optional `NTFY_TOKEN`, `NTFY_PRIORITY`, `NTFY_TAGS`. `NTFY_URL` is required and has no default: a topic on a shared public server is readable by anyone who guesses its name, so alerts must never leave for a third party unless the owner names the server. `send()` POSTs plain text to `<url>/<topic>` with `Title`, `Priority`, `Tags` and `Authorization: Bearer`; files go as real ntfy attachments (`PUT` with `Filename`) and fall back to naming the file when the server refuses. `noBroadcast`, and it wins the notification priority ahead of telegram, discord, slack and whatsapp — both for `alertOwner()` and for the scheduled-task notices `agent.ts` sends when a task starts — because it exists only to receive alerts, while the chat channels are surfaces doing double duty.
+- **Consequence**: Push on a phone without a bot registration, without FCM and without a chat: ntfy's own Android app (or any UnifiedPush distributor) subscribes and stays reachable while Mercury and every client are closed. Deliberately one-way — nothing inbound is parsed, `askToContinue` answers false, `typing` is a no-op: a doorbell, not a chat. The topic is a path segment and is validated as one, because a slash would silently publish elsewhere. No retry or queue: a dead server must not grow a backlog that replays days-old alerts. Not here: ntfy as an inbound chat surface, and any filtering beyond the topic.
+
+## ADR-052: A plugin draws a fenced block — the core learns no syntax
+
+- **Context**: The dashboard could only draw what the client compiled in. Rendering an OpenUI-style block meant a parser inside `ui/` plus a spec-to-DOM path written against the app's own React tree, so a second language was another client change and another Mercury release, and the contract existed twice — once to validate a spec, once to draw it. Any design that runs a third party's drawing code inside the dashboard also has to answer what that code can reach: the conversation, `localStorage`, the session cookie, the network.
+- **Decision**: One contribution point: `contributes.renderers: [{ language, title?, asset, sandbox: "iframe" }]`, plugin API 1.3, four at most. Mercury serves the declared HTML out of the plugin package at `/api/ui/renderers/<id>/<language>` with `sandbox allow-scripts`, `default-src 'none'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'`, `frame-ancestors 'self'` (and the desktop origins) and nosniff, and the dashboard draws it in `<iframe sandbox="allow-scripts">`: an opaque origin, so no same-origin, no cookie, no storage, no reachable network. The host sends the fence's **text** — never a parsed tree — with `complete` and a theme, and the frame answers `ready` / `height` / `error`; the height is reported by the frame and never guessed by the client. The asset route stays public while the listing (`GET /api/ui/renderers`) requires the session: a sandboxed frame can never present a cookie, so the alternative was an authenticated URL that no renderer could load. Install and `plugins validate` refuse a language claimed twice, an asset that is missing or not HTML, a path that leaves the package and anything over 768 KB. With no renderer installed, or with the plugin disabled, `MarkdownRenderer` renders the code block it always rendered, and no core file names a fence language.
+- **Alternatives considered**: running a plugin's React or JS in the app's origin (shares the session, the DOM and the network with the dashboard — the one thing the sandbox removes); a client-side parser per language, which is what the prototype did and why the same grammar had two implementations; rendering the block server-side to HTML (no interactivity, no self-measurement, one server template per language).
+- **Consequence**: A language can ship, be updated and be removed without touching the core, and a hostile renderer's blast radius is one frame with no origin and no network. Two costs are deliberate. A renderer measures itself, so a frame that never reports stays at the minimum height instead of being re-laid out by the host; and the dashboard draws plugin content only while that plugin is enabled, so the same message can look different on two machines. First-party work goes through the same contribution point as a plugin's, so there is no privileged path to drift.>>>>>>> 383f96c (feat(plugins): a plugin can draw a fenced block in the dashboard)

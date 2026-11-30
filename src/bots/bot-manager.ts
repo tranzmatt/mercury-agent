@@ -37,6 +37,8 @@ import { mergePathScopes } from './registry-factory.js';
 import { synthesizeSkill, MIN_TOOLS_FOR_SYNTHESIS } from './skill-synthesis.js';
 import { SkillLoader } from '../skills/loader.js';
 import { logger } from '../utils/logger.js';
+import { audit } from '../security/audit.js';
+import { botApprovalMode, decideBotApproval } from './auto-approve.js';
 import { resolveToolPath, type CwdSource } from '../capabilities/filesystem/resolve-path.js';
 import type {
   BotLiveState,
@@ -304,6 +306,8 @@ export class BotManager {
         }
       } catch { /* a journal we can't read starts the day at zero */ }
     }
+    const fleetCap = this.config.bots?.fleetDailyTokenBudget ?? 0;
+    if (fleetCap > 0 && this.fleetDailyTokens.tokens >= fleetCap) this.fleetPausedDay = today;
     // Resume work a crashed predecessor left behind: pending jobs (and
     // expired-lease claimed jobs) re-enter the in-memory queues. Durable
     // enqueue happens before any ack, so nothing was lost (§2.6).
@@ -633,16 +637,29 @@ export class BotManager {
   }
 
   /**
-   * A bot wants something outside its grants. The question goes to the
-   * owner's inbox (and their phone, if an alert channel is set up) and the run
-   * waits for the answer; no answer in `bots.approvalWaitMinutes` (default 10)
-   * is a no. "Always" goes into this bot's own permissions file, never the
-   * global one.
+   * A bot wants something outside its grants. In auto mode (the default,
+   * ADR-047) it's decided at once: what can be undone goes ahead (an
+   * overwritten file is backed up first), what can't is refused — the run
+   * never waits. In ask mode the question goes to the owner's inbox (and
+   * their phone, if an alert channel is set up) and the run waits for the
+   * answer; no answer in `bots.approvalWaitMinutes` (default 10) is a no.
+   * "Always" goes into this bot's own permissions file, never the global one.
    */
   private async askOwner(botId: string, prompt: string): Promise<string> {
     const manifest = this.store.get(botId);
     const runId = [...(this.running.get(botId) ?? [])][0];
     if (!manifest || !runId) return 'no';
+    if (botApprovalMode(manifest, this.config) === 'auto') {
+      const d = decideBotApproval(prompt, { cwd: this.store.sandboxDir(botId), backupDir: join(this.store.botDir(botId), 'backups') });
+      const what = prompt.split('\n')[0].slice(0, 100);
+      this.emitBotActivity({
+        botId, jobId: runId, kind: 'step', stepIndex: 0, elapsedMs: 0,
+        label: d.answer === 'yes' ? `Auto-approved: ${d.reason}` : `Refused (can't be undone): ${d.reason}`,
+      });
+      audit(d.answer === 'yes' ? 'bot.auto.allowed' : 'bot.auto.refused', { who: `bot:${botId}`, by: 'auto', detail: `${what} — ${d.reason}${d.backup ? ` (backup: ${d.backup})` : ''}` });
+      logger.info({ botId, runId, answer: d.answer, what, reason: d.reason, backup: d.backup }, 'Bot approval decided automatically');
+      return d.answer;
+    }
     const minutes = Math.max(1, Math.min(60, this.config.bots?.approvalWaitMinutes ?? 10));
     const { approval, answer } = this.approvals.ask({ botId, botName: manifest.name, runId, prompt }, minutes * 60_000);
     const what = prompt.split('\n')[0];
@@ -1055,6 +1072,7 @@ export class BotManager {
         steps: output.steps,
         toolCalls: output.toolCalls,
         peakInputTokens: output.peakInputTokens,
+        ...(output.tokensCached > 0 ? { tokensCached: output.tokensCached } : {}),
         outcome: output.outcome,
         ...(output.deliverables.length > 0 ? { deliverables: output.deliverables } : {}),
         ...(output.claimedWithoutAction ? { claimedWithoutAction: true } : {}),
@@ -1396,6 +1414,7 @@ export class BotManager {
     return {
       input: {
         manifest,
+        approvals: botApprovalMode(manifest, this.config),
         trigger: job.trigger,
         prompt: job.prompt,
         attachments: job.attachments,
@@ -2245,12 +2264,13 @@ export class BotManager {
       lines.push(`- **${m.name}** (\`${m.id}\`)${desc}${fleetTag} [${state}]`);
     }
     lines.push(`Bot control (never route bot work through this main conversation):
-- \`/bot <id> <message>\` or \`@<id> <message>\` — dispatch a task to a bot; the result lands ONLY in the bot's own thread (\`/bots open <id>\`), never in this chat.
+- \`/bot <id> <message>\` or \`@<id> <message>\` — dispatch a task to a bot. Its reply lands in its own thread (\`/bots open <id>\`), never in this chat.
 - \`/bots open <id>\` — open the bot's own chat; \`/bots\` — roster with live states.
+- Solo bots and fleet leads deliver files to named folders under \`${this.store.deliverablesRoot()}\`. Crew work lives under the lead's \`work/\` folder. \`/bots outputs [id]\` lists delivered files and \`/bots folder <id>\` opens the folder.
 - \`/bots create <id> "Name" "Description"\` — onboard; \`/bots persona <id> <text>\` — set its character.
 - \`/bots export <id> [path]\` — shareable bundle (manifests + personas + permissions + skills; a lead's bundle carries its whole crew); \`/bots import <path>\` — recreate bots from a bundle (imported bots start disabled). Sandbox, journals, and .env never travel.
 - \`/bots journal <id>\` — recent runs; \`/bots dlq\` — failed jobs (replayable); \`/bots stop|start|enable|disable <id>\`; \`/bots run <id> [routine]\` — fire a routine now (or a bare wake).
-- Bots share data through the fleet-shared folder (\`${this.store.sharedSandboxDir()}\`); each also has a private sandbox next to its persona. Their outputs land in their own threads.
+- Bots share data through the fleet-shared folder (\`${this.store.sharedSandboxDir()}\`); each also has a private sandbox next to its persona.
 - The dispatch_bot tool lets you hand a task to a bot mid-conversation and continue talking; the result is delivered when the bot finishes.`);
     return lines.join('\n');
   }

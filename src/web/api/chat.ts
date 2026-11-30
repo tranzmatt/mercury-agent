@@ -1,6 +1,8 @@
 import { trackStream } from '../../security/live-streams.js';
-import { isThisComputer, principalKey, principalOf } from '../middleware.js';
+import { openLiveLink } from '../../reach/presence.js';
+import { isThisComputer, originOf, principalKey, principalLabel, principalOf } from '../middleware.js';
 import { requireOwner } from '../owner-gate.js';
+import { audit } from '../../security/audit.js';
 import { protectedReason } from '../../security/protected-paths.js';
 import { Hono } from 'hono';
 import { commandCatalog } from '../../core/commands/catalog.js';
@@ -290,7 +292,12 @@ chat.get('/api/chat/activity', (c) => {
       const send = (data: string) => { try { controller.enqueue(encoder.encode(data)); } catch { /* closed */ } };
       send(`event: connected\ndata: ${JSON.stringify({ id: clientId })}\n\n`);
       const keepalive = setInterval(() => send(': keepalive\n\n'), 15000);
-      const cleanup = () => { clearInterval(keepalive); ch.removeActivityClient(clientId); untrack(); };
+      // A paired phone's stream is how Mercury rings and notifies it (ADR-046): it's live while this is open.
+      const principal = principalOf(c);
+      const unlink = principal?.kind === 'device'
+        ? openLiveLink(principal.deviceId, (event, data) => send(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`))
+        : () => {};
+      const cleanup = () => { clearInterval(keepalive); ch.removeActivityClient(clientId); unlink(); untrack(); };
       // Revoking the device (or signing the browser out) ends this stream at once.
       const untrack = trackStream(principalKey(principalOf(c)), () => { cleanup(); try { controller.close(); } catch { /* closed */ } });
       c.req.raw.signal.addEventListener('abort', cleanup);
@@ -464,11 +471,8 @@ chat.put('/api/chat/settings', async (c) => {
   const body = await c.req.json<Partial<ChatWebSettings>>();
   const current = webChannel.getSettings();
   const stored = loadSettings();
-  // Widening what Mercury may do, from another device, is the owner's call.
-  if (body.bypassPermissions === true && !current.bypassPermissions) {
-    const wait = requireOwner(c, { id: 'permissions.allow-all', title: 'Turn on Allow All (Mercury acts without asking)' });
-    if (wait) return wait;
-  }
+  // Allow All from a paired device needs no approval step: that device can already answer every
+  // "Allow once" itself, so a gate here only added friction. It is audited below.
   if (typeof body.workspace === 'string' && body.workspace !== stored.workspace) {
     const wait = requireOwner(c, { id: `workspace.root:${body.workspace}`, title: 'Change the workspace folder', detail: body.workspace });
     if (wait) return wait;
@@ -481,7 +485,13 @@ chat.put('/api/chat/settings', async (c) => {
   webChannel.setBypassPermissions(next.bypassPermissions);
   webChannel.setRestrictUser(next.restrictUser);
   saveSettings(next);
-  if (typeof body.bypassPermissions === 'boolean') savePermissionMode(body.bypassPermissions ? 'allow-all' : 'ask-me');
+  if (typeof body.bypassPermissions === 'boolean') {
+    savePermissionMode(body.bypassPermissions ? 'allow-all' : 'ask-me');
+    if (body.bypassPermissions !== current.bypassPermissions) {
+      const origin = originOf(c);
+      audit('permissions.mode', { who: principalLabel(principalOf(c)), ip: origin.clientIpKnown ? origin.clientIp : undefined, detail: body.bypassPermissions ? 'Allow All' : 'Ask Me' });
+    }
+  }
   return c.json({ success: true, ...next, permissionMode: loadPermissionMode() });
 });
 
@@ -535,7 +545,7 @@ chat.post('/api/chat/permission/:id', async (c) => {
 
 /**
  * Failed model lookups are remembered briefly so that opening the picker
- * while Ollama is down (or ChatGPT is signed out) doesn't wait on a timeout
+ * while a provider is down doesn't wait on a timeout
  * every time.
  */
 const LOOKUP_RETRY_MS = 30_000;
@@ -559,30 +569,6 @@ async function listOllamaModels(server: Pick<ProviderConfig, 'baseUrl' | 'userna
     return (data.models ?? []).map((m) => m.name ?? '').filter(Boolean).sort();
   } catch {
     failedLookups.set(lookup, Date.now());
-    return [];
-  }
-}
-
-/** Models the signed-in ChatGPT plan offers; cached because the lookup is slow. */
-let chatgptModelCache: { at: number; models: string[] } | null = null;
-const CHATGPT_MODEL_TTL_MS = 10 * 60 * 1000;
-
-async function listChatGPTModels(): Promise<string[]> {
-  if (chatgptModelCache && Date.now() - chatgptModelCache.at < CHATGPT_MODEL_TTL_MS) {
-    return chatgptModelCache.models;
-  }
-  if (recentlyFailed('chatgpt')) return [];
-  try {
-    const { getValidChatGPTSession } = await import('../../auth/chatgpt-session.js');
-    const { fetchChatGPTModels } = await import('../../auth/chatgpt-models.js');
-    const session = await getValidChatGPTSession();
-    if (!session) throw new Error('not signed in');
-    const catalog = await fetchChatGPTModels(session.accessToken, session.accountId);
-    chatgptModelCache = { at: Date.now(), models: catalog.models };
-    failedLookups.delete('chatgpt');
-    return catalog.models;
-  } catch {
-    failedLookups.set('chatgpt', Date.now());
     return [];
   }
 }
@@ -625,9 +611,13 @@ async function listMercuryCloudModels(): Promise<string[]> {
 }
 
 /** Providers that serve many models list each one; others list their configured model. */
-async function listProviderModels(p: ProviderConfig): Promise<string[]> {
+async function listProviderModels(p: ProviderConfig, forceRefresh: boolean): Promise<string[]> {
   if (p.name === 'ollamaLocal') return listOllamaModels(p);
-  if (p.name === 'chatgptWeb') return [...(await listChatGPTModels())];
+  if (p.name === 'chatgptWeb') {
+    const { fetchProviderModelCatalog } = await import('../../utils/provider-models.js');
+    const catalog = await fetchProviderModelCatalog('chatgptWeb', p, { forceRefresh });
+    return [catalog.recommendedModel, ...catalog.models];
+  }
   if (p.name === 'mercuryCloud') return listMercuryCloudModels();
   return [];
 }
@@ -668,15 +658,25 @@ chat.get('/api/chat/models', async (c) => {
   const currentPc = active.find((p) => p.name === current.name);
   if (currentPc && current.model) await discoverReasoningCaps(currentPc, current.model).catch(() => undefined);
   const entries: ({ name: string; model: string; available: boolean; isCurrent: boolean } & ReturnType<typeof describeModel>)[] = [];
-  const perProvider = await Promise.all(active.map((p) => listProviderModels(p)));
+  const forceRefresh = c.req.query('refresh') === '1';
+  const notices: string[] = [];
+  const perProvider = await Promise.all(active.map(async (p) => {
+    try {
+      return await listProviderModels(p, forceRefresh);
+    } catch (err) {
+      notices.push(err instanceof Error ? err.message : 'Could not load the model catalog.');
+      return [];
+    }
+  }));
   for (const [i, p] of active.entries()) {
     const models = perProvider[i];
+    const configuredAvailable = p.name !== 'chatgptWeb' || !models.length || models.includes(p.model);
     if (models.length && !models.includes(p.model)) models.unshift(p.model);
     for (const model of models.length ? models : [p.model]) {
       entries.push({
         name: p.name,
         model,
-        available: true,
+        available: model !== p.model || configuredAvailable,
         isCurrent: p.name === current.name && model === current.model,
         ...describeModel(p.name, model),
       });
@@ -687,8 +687,7 @@ chat.get('/api/chat/models', async (c) => {
   const chatKey = sessionId && isValidModelRef(sessionId) ? sessionId : undefined;
   const effort = effortFor(current.name, current.model, chatKey);
   return c.json({
-    // Lookups that failed, said plainly (an expired Mercury Cloud sign-in).
-    notices: active.some((p) => p.name === 'mercuryCloud') && cloudProblem ? [cloudProblem] : [],
+    notices: active.some((p) => p.name === 'mercuryCloud') && cloudProblem ? [...notices, cloudProblem] : notices,
     current: {
       ...current,
       ...describeModel(current.name, current.model),

@@ -58,7 +58,7 @@ Install it in one line. Talk to it from anywhere. It is still there tomorrow, an
 | **Install** | One-line installer with no Node.js required, or `npm i -g @cosmicstack/mercury-agent` on Node.js 22+ |
 | **Runs on** | macOS, Linux, Windows, and Android via Termux |
 | **Talk to it from** | Terminal UI, Telegram, Discord, Slack, Signal, and a local web dashboard |
-| **Models** | DeepSeek, OpenAI, Anthropic, Grok, Ollama (cloud and local), LM Studio, any OpenAI-compatible endpoint, Mercury Cloud, and more, with automatic fallback |
+| **Models** | DeepSeek, OpenAI, Anthropic, Amazon Bedrock, Grok, Ollama (cloud and local), LM Studio, any OpenAI-compatible endpoint, Mercury Cloud, and more, with automatic fallback |
 | **Safety** | Shell blocklist, per-folder read/write scopes, approval prompts, SSRF-guarded fetches, secret redaction in logs |
 | **Memory** | Second Brain: typed, deduplicated facts in SQLite with full-text search, all on your disk |
 | **Tools** | About 50 built in (files, shell, git, GitHub, web, scheduler, memory, sub-agents) plus installable skills |
@@ -211,7 +211,7 @@ Design notes: [BOTS-ARCHITECTURE.md](BOTS-ARCHITECTURE.md).
 - **Network:** `fetch_url` blocks private address ranges and caps response sizes.
 - **Optional browser reader:** [isolated public-page rendering](docs/isolated-browser.md) uses an installed browser with a separate temporary profile per chat, approved navigation, bounded snapshots and a strict network guard. Page actions and JavaScript are disabled; no browser engine is bundled.
 - **Modes:** *Ask Me* or *Allow All* per session, changeable with `/permissions`.
-- **Secrets:** API keys live in `~/.mercury/.env`, logs redact them, and the dashboard password is random on first run.
+- **Secrets:** API keys live in `~/.mercury/.env`, logs redact them, and there is no password to guess: devices connect with a QR code or a device token, and the dashboard opens with `mercury web`.
 
 Report a vulnerability through [SECURITY.md](SECURITY.md).
 
@@ -246,6 +246,7 @@ Mercury tries your default provider first and falls back to the others if it fai
 | DeepSeek | `deepseek-chat` | `DEEPSEEK_API_KEY` |
 | OpenAI | `gpt-4o-mini` | `OPENAI_API_KEY` |
 | Anthropic | `claude-sonnet-4` | `ANTHROPIC_API_KEY` |
+| Amazon Bedrock | `us.anthropic.claude-sonnet-4-6` | your AWS credentials (SSO profile, env keys, or role), or `AWS_BEARER_TOKEN_BEDROCK` |
 | Grok (xAI) | `grok-4` | `GROK_API_KEY` |
 | Atlas Cloud | `qwen/qwen3.5-flash` | `ATLASCLOUD_API_KEY` |
 | Runcrate | `deepseek-ai/DeepSeek-V4.1-Flash` | `RUNCRATE_API_KEY` |
@@ -256,8 +257,13 @@ Mercury tries your default provider first and falls back to the others if it fai
 | Ollama Local | your local model | none |
 | LM Studio | your local model | none |
 | OpenAI-compatible | any | `OPENAI_COMPAT_API_KEY` and `OPENAI_COMPAT_BASE_URL` |
+| OpenRouter | any namespaced id, e.g. `anthropic/claude-sonnet-4.6` | `OPENROUTER_API_KEY` (base URL defaults to `https://openrouter.ai/api/v1`) |
 
 LiteLLM and GitHub Copilot endpoints are also available through `mercury doctor`.
+
+For **OpenAI (ChatGPT Plus/Pro)**, Mercury discovers models from the signed-in account's Codex catalog. Open the dashboard's chat model picker to see the catalog. Mercury refreshes it on demand, reusing successful lookups for up to ten minutes. Click **Refresh ChatGPT models** in the picker to check immediately. Refreshing the list leaves your configured model in place.
+
+Amazon Bedrock uses the standard AWS credential chain, including named IAM Identity Center (SSO) profiles. Set `BEDROCK_ENABLED=true`, `BEDROCK_REGION`, and `BEDROCK_MODEL` for your AWS account. Optionally set `BEDROCK_AWS_PROFILE` to choose a profile. Bedrock accepts foundation model IDs and inference profile IDs such as `us.anthropic.claude-sonnet-4-6`. The Settings model check uses the regional Bedrock control plane and requires `bedrock:ListInferenceProfiles` and `bedrock:ListFoundationModels`. Running a model requires separate invocation permissions. `BEDROCK_BASE_URL` overrides the inference endpoint.
 
 A server behind a reverse proxy with a username and password (for example Ollama behind nginx) works with Ollama Local, OpenAI-compatible, LM Studio, LiteLLM and Atomic Chat. Set `username` and `password` on the provider in `mercury.yaml`; Mercury then sends `Authorization: Basic ...` instead of the API key. Use `https://` for any server that is not on your own machine. Behind Cloudflare, set SSL/TLS mode to Full (strict): in Flexible mode the hop from Cloudflare to your server is plain http.
 
@@ -294,7 +300,7 @@ providers:
 | `mercury skills` | `search`, `browse`, `view`, `install`, `remove`, `update`, `doctor` |
 | `mercury cloud` | `connect`, `disconnect`, `status`, `login`, `models` |
 | `mercury service` | `install`, `uninstall`, `status` |
-| `mercury web-reset-password` | Reset the dashboard password |
+| `mercury web` | Open the web dashboard here, signed in (a one-time link) |
 | `mercury uninstall [--purge-data]` | Remove Mercury, optionally with all data |
 
 </details>
