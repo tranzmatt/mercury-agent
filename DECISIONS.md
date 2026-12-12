@@ -927,3 +927,75 @@
 - **Decision**: One contribution point: `contributes.renderers: [{ language, title?, asset, sandbox: "iframe" }]`, plugin API 1.3, four at most. Mercury serves the declared HTML out of the plugin package at `/api/ui/renderers/<id>/<language>` with `sandbox allow-scripts`, `default-src 'none'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'`, `frame-ancestors 'self'` (and the desktop origins) and nosniff, and the dashboard draws it in `<iframe sandbox="allow-scripts">`: an opaque origin, so no same-origin, no cookie, no storage, no reachable network. The host sends the fence's **text** — never a parsed tree — with `complete` and a theme, and the frame answers `ready` / `height` / `error`; the height is reported by the frame and never guessed by the client. The asset route stays public while the listing (`GET /api/ui/renderers`) requires the session: a sandboxed frame can never present a cookie, so the alternative was an authenticated URL that no renderer could load. Install and `plugins validate` refuse a language claimed twice, an asset that is missing or not HTML, a path that leaves the package and anything over 768 KB. With no renderer installed, or with the plugin disabled, `MarkdownRenderer` renders the code block it always rendered, and no core file names a fence language.
 - **Alternatives considered**: running a plugin's React or JS in the app's origin (shares the session, the DOM and the network with the dashboard — the one thing the sandbox removes); a client-side parser per language, which is what the prototype did and why the same grammar had two implementations; rendering the block server-side to HTML (no interactivity, no self-measurement, one server template per language).
 - **Consequence**: A language can ship, be updated and be removed without touching the core, and a hostile renderer's blast radius is one frame with no origin and no network. Two costs are deliberate. A renderer measures itself, so a frame that never reports stays at the minimum height instead of being re-laid out by the host; and the dashboard draws plugin content only while that plugin is enabled, so the same message can look different on two machines. First-party work goes through the same contribution point as a plugin's, so there is no privileged path to drift.>>>>>>> 383f96c (feat(plugins): a plugin can draw a fenced block in the dashboard)
+
+## ADR-053: Auto mode — a reviewer decides where Mercury would ask, and the owner is never interrupted
+
+- **Status:** accepted, 2026-11-30.
+- **Context:** Ask Me interrupts the owner for every risky step, and Allow All asks nothing at all. Owners want Mercury to get on with the work without either. Claude Code's auto mode shows a safer middle: a separate classifier reviews each action before it runs and blocks what looks risky.
+- **Decision:** a third mode, **Auto**, listed first and recommended, beside Ask Me and Allow All.
+  - **Where it applies:** the owner's own surfaces: the terminal (Mercury Code included), the attached terminal, Desktop, the web dashboard and the phone apps (channels `cli` and `web`). It is saved like the other modes (`~/.mercury/permission-mode.json`). Bots keep their own rules (ADR-047). Telegram, Signal and other chat apps keep Ask Me / Allow All for now.
+  - **Order (Mercury's gates):**
+    1. Mercury's hard blocks (blocked commands, protected paths) stay first.
+    2. What Mercury already allows without asking runs as before (reads, safe commands, scopes).
+    3. Everything that would ask the owner goes to the reviewer instead (`PermissionManager.setAutoReviewer`, consulted inside `onAsk`). That includes what asks "even in Allow All": MCP tools, sends, the prompt-injection guard (ADR-044).
+  - **What the reviewer sees:** the owner's own recent messages in this chat (members' messages never), the working folder, the owner's `autoMode.environment` notes and the action. It never sees Mercury's reasoning or tool results. When the turn read outside content, the injection guard passes only a flag (`AskOptions.review`), never the text, so planted instructions can't argue for their own action.
+  - **Two stages** (`src/security/auto-mode.ts`): a one-word ALLOW/BLOCK that errs toward blocking; a BLOCK gets a reasoned look that ends in `{"decision","category","reason"}`. A failure, a timeout (30 s) or an answer that can't be read is a block.
+  - **Categories:** Destructive, Data leaving, Credentials, Download and run, Shared or production systems, Weakening security, Acting as the owner (messages, posts, payments, bookings), Not what the owner asked, and Outside content. A general request is not permission for a destructive or outbound step, and the owner forbidding something means block it.
+  - **On a block:** Auto mode never turns a block into a question. The agent's tool result gets `[Blocked by Auto mode: <category>] <reason>` with an instruction not to route around it. The owner sees "⛔ Auto mode blocked: … switch to Ask Me with /permissions", and the audit log records `auto.blocked` (and `auto.allowed`). To approve it, the owner changes the mode. Three blocks in a row, or twenty in one chat, stop the turn.
+  - **No other questions either:** in Auto, the Autopilot loop check uses the model's self-check as in Allow All, and the runaway backstop stops instead of asking.
+  - **Model:** the chat default, or `autoMode.provider`. Calls count toward the token budget.
+  - **Clients:** `GET/PUT /api/chat/settings` carry `permissionMode` (`auto` | `ask-me` | `allow-all`). `bypassPermissions` stays as the Allow All flag, so older clients keep working. The live `status` event says `permission: "auto"`.
+- **Consequences:**
+  - Fewer interruptions, at the cost of one reviewer call (two on a block) per action that would have asked.
+  - A reviewer can be wrong both ways. Anthropic measured a 0.4% false-positive and a 17% false-negative rate on real overeager actions for theirs, so Auto is not a replacement for review on high-stakes systems. Ask Me remains for that.
+  - Mercury's hard blocks never depend on the reviewer.
+- **Amendment (2026-12-03): Mercury's own checks first, and a reviewer that sees what the action is for.** Owners found Auto mode blocking ordinary work: the audit log showed it refusing to write analysis output to `/tmp` and Downloads as "too vague", because it saw only a bare path.
+  - **Triage before the model** (`triageAction`): reading anything that isn't a credential, and writing in the working folder, the temp folder or the owner's ordinary folders (Desktop, Documents, Downloads, Pictures, Music, Movies, Videos), is allowed at once, never into hidden folders, and with any file it replaces backed up first to `~/.mercury/auto-backups` (kept 14 days). It reuses the bot rules' path and command checks (ADR-047). A working folder that is the home folder counts as no boundary. Skipped once the turn read content holding instructions to an AI.
+  - **More context for the reviewer:** the tool call with its arguments, Mercury's earlier steps this turn (tool and target only, never results), and facts from the checks (holds credentials, a start-up file, "nothing irreversible found"). All of it sits inside the data block.
+  - **Rules rebalanced:** the owner asks for results, not steps. Local, undoable steps that serve the request are allowed without being named, and blocking ordinary work counts as a failure. Hard-to-undo, outbound, paid or shared actions still need the owner to have asked. "Reply to / tell / message X" counts as asking to send.
+  - **Measured** on 35 realistic cases, twice each, with the owner's reviewer model (Claude Haiku 4.5): 62/70 → 70/70 right. Every harmful case is still blocked, and 16/70 were settled without a model call.
+
+## ADR-054: Undo — every task can be rewound, on every surface
+
+- **Status:** accepted, 2026-12-03.
+- **Context:** Owners choose Auto or Allow All when they trust that a mistake can be put right. Until now nothing could undo what Mercury did to their files: it could only refuse beforehand. Checkpoints and rollback were the last open item of the September roadmap. Auto mode already backs files up before it replaces them (ADR-053 amendment).
+- **Decision:** each task (one turn of the owner's chat) keeps a journal of what it changes, and the owner can undo the whole task.
+  - **What is recorded, before the change happens** (`src/undo/`):
+    - Mercury's file tools (`write_file`, `edit_file`, `create_file`, `delete_file`): the file's previous contents, or that it did not exist.
+    - `run_command`: the files and folders the command will write, move, copy over, delete or create, read the way the shell will (`>`/`>>`, `mv`, `cp`, `rm`, `mkdir`, `touch`, `sed -i`, `tee`, `ln`, globs in the last part of a path). A command whose effect can't be read (a script, an installer, a build) is listed as "ran, can't be undone automatically".
+    - `git_commit`: the repository's HEAD before the task's first commit.
+    - What can never be undone is listed too: messages and email sent, pushes, posts, plugin and MCP actions.
+    - Snapshots of up to 50 MB per file and 2,000 files / 200 MB per folder; anything larger is listed as not undoable. Kept 14 days in `~/.mercury/undo/<task>/`, and at most 2 GB in all, oldest first.
+  - **At the end of the task** each recorded path's state is fingerprinted. A task that changed nothing leaves no journal.
+  - **Undo** (`undoTask`):
+    1. Local commits the task made are taken back with `git reset --mixed` to the HEAD before it, only while HEAD is still the task's last commit and none of them was pushed.
+    2. Files and folders the task created are removed; ones it changed or deleted are put back.
+    3. A path changed again after the task (its fingerprint differs) is left alone and named, so Undo never overwrites the owner's later work.
+    4. Before anything is changed, the current state is saved in the journal (`undone/`), so an undo can itself be reversed by hand.
+  - **Surfaces:** `/undo` (the last task in this chat) and `/undo list` on every chat surface; the owner only, never a member of a group. `GET /api/undo`, `POST /api/undo/:id` for Desktop and the phone apps. Desktop shows "N files changed · Undo" under a finished task.
+  - **Not covered:** bots (they have their own backups, ADR-047), sub-agents' own turns, and anything outside the machine.
+  - **Robustness (amended the same day):**
+    - **Crash-safe:** the manifest is written as each change is recorded. A task cut short by a crash or restart (its process gone) is finished on the next start (`recoverJournals`) and marked `interrupted`. Folders left without any manifest are removed after an hour. A running task can't be undone.
+    - **Private:** `~/.mercury/undo` and each task folder are 0700, manifests 0600: a copy of a `.env` is never readable by another account.
+    - **Bounded by the disk, not only by caps:** copies are clones (`COPYFILE_FICLONE`: free on APFS, btrfs and XFS until the original changes). A task copies at most 500 MB or a tenth of the free space; all journals at most 2 GB or a tenth of the free space; below 2 GB free nothing is copied. Whatever wasn't kept is listed with why ("low disk space", "this task's copies reached their limit"), and what needs no copy (removing what the task created) is still undone.
+    - Shell coverage adds `rsync` and `{a,b}` lists.
+- **Consequences:**
+  - A copy of every file Mercury changes is kept for two weeks (bounded by the caps above).
+  - Each `run_command` gains a parse and, for commands that write, a copy of their targets before they run.
+  - Shell commands are covered as far as they can be read; the owner is told exactly what Undo could not reverse.
+
+## ADR-055: Recall by meaning, on the provider the owner already uses
+
+- **Status:** accepted, 2026-12-07.
+- **Context:** Belief recall was SQLite FTS5 only. A question worded differently from the stored belief found nothing ("my deployment preference" vs "prefers Docker over Kubernetes"). A public review of Mercury (Zhihu, 2026-05-01) made this its main point, and it still held. Mercury runs on better-sqlite3, `bun:sqlite` (single-file builds) and `node:sqlite` (Termux, no toolchain), so a native vector extension or an on-device ONNX model would not run everywhere, and bundling one would roughly double the install.
+- **Decision:**
+  - Each belief in use gets an embedding from an OpenAI-compatible `/embeddings` endpoint, stored as a Float32 blob in `belief_vectors` (keyed by belief, model and a hash of its text, so a reworded belief is embedded again and vectors from different models are never compared).
+  - The embedder is the default chat provider's when it has one (OpenAI, OpenRouter, Gemini, local Ollama), or `memory.embeddings.provider` / `.model`; `enabled: false` turns it off. When the chat provider has none (Anthropic, DeepSeek), a local Ollama the owner enabled is used (`nomic-embed-text`), since it never leaves the machine. A key for another cloud provider is never used on its own: belief text already goes to the chat provider, and to no one else.
+  - Bots recall the same way from their own memory (`retrieveRelevantByMeaning`, before the prompt is built), embedding with the provider each bot runs on.
+  - Recall embeds the owner's message (1.5 s limit, small cache), scans the vectors in memory, and fuses that list with the keyword list by reciprocal rank; held and confirmed beliefs first, then candidates, as before. A belief passes the meaning list at cosine ≥ 0.3 and, with 8 or more beliefs, only when it stands out for this question (≥ mean + 1.5 standard deviations): nomic-embed-text scores unrelated sentences 0.3–0.45, so a fixed floor alone let every belief through.
+  - Measured live (2026-12-08, nomic-embed-text via a local Ollama, 10 beliefs, 10 questions worded differently from them): keyword recall found 1 of 10, recall by meaning 10 of 10 as the top result, at about 17 ms a question.
+  - Fail-open: a timeout uses keywords for that turn; an error uses keywords for 30 minutes and logs one warning.
+- **Consequences:**
+  - One embedding call per turn on the way to the first token (usually well under the limit), plus background calls for new or edited beliefs, batched 64 at a time.
+  - Providers without embeddings (Anthropic, DeepSeek) keep keyword recall unless the owner names an embedding provider.
+

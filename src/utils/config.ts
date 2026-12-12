@@ -92,6 +92,7 @@ export type ProviderName =
   | 'ollamaCloud'
   | 'ollamaLocal'
   | 'atomicChat'
+  | 'rapidMlx'
   | 'openaiCompat'
   | 'openrouter'
   | 'mimo'
@@ -151,6 +152,7 @@ export interface MercuryConfig {
     ollamaCloud: ProviderConfig;
     ollamaLocal: ProviderConfig;
     atomicChat: ProviderConfig;
+    rapidMlx: ProviderConfig;
     openaiCompat: ProviderConfig;
     openrouter: ProviderConfig;
     mimo: ProviderConfig;
@@ -239,6 +241,17 @@ export interface MercuryConfig {
        *  context after retrieving from its local second brain. Defaults to
        *  true when the agent is paired with Mercury Cloud. */
       poolSearch?: boolean;
+    };
+    /**
+     * Meaning-based recall (ADR-055). Unset: the default chat provider's
+     * embeddings when it has them (OpenAI, OpenRouter, Gemini, local Ollama),
+     * keyword recall otherwise. `provider` names an entry in `providers`;
+     * `model` its embedding model; `enabled: false` turns it off.
+     */
+    embeddings?: {
+      enabled?: boolean;
+      provider?: string;
+      model?: string;
     };
     /** The Owner Model's learning calls (ADR-026): per-turn extraction and the reflection pass. */
     learning?: {
@@ -361,6 +374,12 @@ export interface MercuryConfig {
     publicUrl?: string;
   };
   mcp?: McpConfig;
+  /**
+   * Auto mode (ADR-053): the reviewer that decides instead of asking.
+   * `environment`: plain notes on what the owner trusts ("my company's GitHub org", "deploys go through CI").
+   * `provider`: which provider reviews (default: the chat default).
+   */
+  autoMode?: { environment?: string; provider?: string };
   /** Opt-in: discover plugin and MCP schemas on demand in the main agent's tool loop. */
   toolDiscovery?: { enabled?: boolean };
   /**
@@ -523,6 +542,13 @@ export function getDefaultConfig(): MercuryConfig {
         baseUrl: getEnv('ATOMIC_CHAT_BASE_URL', 'http://127.0.0.1:1337/v1'),
         model: getEnv('ATOMIC_CHAT_MODEL', ''),
         enabled: getEnvBool('ATOMIC_CHAT_ENABLED', false),
+      },
+      rapidMlx: {
+        name: 'rapidMlx',
+        apiKey: '',
+        baseUrl: getEnv('RAPID_MLX_BASE_URL', 'http://127.0.0.1:8000/v1'),
+        model: getEnv('RAPID_MLX_MODEL', ''),
+        enabled: getEnvBool('RAPID_MLX_ENABLED', false),
       },
       openaiCompat: {
         name: 'openaiCompat',
@@ -946,7 +972,7 @@ export function isProviderConfigured(provider: ProviderConfig): boolean {
   if (provider.name === 'mercuryCloud') {
     return provider.model.length > 0;
   }
-  if (provider.name === 'ollamaLocal' || provider.name === 'atomicChat') {
+  if (provider.name === 'ollamaLocal' || provider.name === 'atomicChat' || provider.name === 'rapidMlx') {
     return provider.baseUrl.length > 0 && provider.model.length > 0;
   }
   if (provider.name === 'ollamaCloud') {

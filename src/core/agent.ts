@@ -1,3 +1,4 @@
+import { resolveEmbedder } from '../memory/belief-vectors.js';
 import { generateText, streamText, stepCountIs } from 'ai';
 import path from 'node:path';
 import { homedir, tmpdir } from 'node:os';
@@ -21,6 +22,7 @@ import { ownerTasks, ownerTaskSettledText, ownerTaskText, parseOwnerTaskReply } 
 import { reachService } from '../reach/service.js';
 import { approvalAnsweredText, approvalRequestText, isOwnerSender, newLocationText, parseApprovalReply } from '../security/approval-messages.js';
 import { audit } from '../security/audit.js';
+import { loadPermissionMode } from '../capabilities/permission-mode-store.js';
 import { setApprovalRoutes } from '../web/owner-gate.js';
 import { onDeviceNewLocation } from '../web/middleware.js';
 import { artifactKindLabel, artifactRef, formatBytes } from '../artifacts/ref.js';
@@ -30,6 +32,8 @@ import { createProvider } from '../providers/registry.js';
 import type { BaseProvider } from '../providers/base.js';
 import { Lifecycle } from './lifecycle.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { beginTaskJournal, describeTask, finishTaskJournal } from '../undo/journal.js';
+import { BlockCounter, autoSteps, claimAutoStepsForTurn, currentAutoCall, noteAutoBlock, reviewAction, triageAction } from '../security/auto-mode.js';
 import { runInTurnScope } from '../utils/turn-scope.js';
 import { claimToolImagesForTurn } from '../capabilities/tool-images.js';
 import { TurnGovernor, machineFacts, resolveTurnLimit, type GovernedTurn } from './turn-governor.js';
@@ -516,6 +520,17 @@ const MAX_SELF_CHECKS = 3; // max AI self-checks per request before hard-abortin
  * benefit from full research mode? Conservative — false negatives just fall
  * through to a normal answer, so we prefer specificity over recall.
  */
+/**
+ * How many beliefs about the owner go into a turn, from how much of today's
+ * token budget is used: more context while there is room, less as it runs
+ * out. With no daily budget set, usage reads 0%: the generous end.
+ */
+export function beliefsForBudget(usedPercent: number): number {
+  if (!Number.isFinite(usedPercent) || usedPercent < 50) return 8;
+  if (usedPercent < 85) return 5;
+  return 2;
+}
+
 function looksResearchy(text: string): boolean {
   const t = text.toLowerCase();
   if (t.length < 24) return false; // too short to be a research question
@@ -1804,6 +1819,114 @@ export class Agent {
     return { ok: true };
   }
 
+  /** Repeated Auto mode blocks per chat (three in a row, or twenty, stop the turn). */
+  private readonly autoBlocks = new BlockCounter();
+
+  /**
+   * Auto mode (ADR-053): where Mercury would ask the owner, a reviewer model
+   * decides. Applies on the owner's own surfaces (the terminal and Mercury
+   * Code, Desktop, the web dashboard, the phone apps) when the saved mode is
+   * Auto; null everywhere else, so the usual question is asked. Bots keep
+   * their own rules (ADR-047), chat apps their Ask Me / Allow All.
+   */
+  async reviewForAutoMode(prompt: string, options?: import('../capabilities/permissions.js').AskOptions): Promise<'yes' | 'no' | null> {
+    if (!this.inAutoMode()) return null;
+    const channelType = this.capabilities.permissions.getCurrentChannelType();
+    const msg = this.currentMessage;
+    const action = options?.review?.action ?? prompt;
+    const what = action.split('\n')[0].slice(0, 160);
+    const cwd = this.capabilities.getCwd();
+    // Mercury's own checks first: what plainly can't hurt the owner (reading, writing in
+    // the working, temp or ordinary folders with a backup) goes ahead without a model call.
+    // Not after the turn read content carrying instructions to an AI: then the reviewer looks.
+    const triage = options?.review?.outside || exposure().suspicious
+      ? null
+      : triageAction(action, { cwd, home: homedir(), backupDir: path.join(getMercuryHome(), 'auto-backups') });
+    if (triage?.allow) {
+      audit('auto.allowed', { who: channelType, by: 'auto', detail: `${what} — ${triage.reason}` });
+      logger.info({ allow: true, stage: 0, what }, 'Auto mode decided');
+      this.autoBlocks.record(this.turn()?.laneKey ?? channelType, true);
+      return 'yes';
+    }
+    const call = options?.review ? undefined : currentAutoCall();
+    const steps = autoSteps();
+    const verdict = await reviewAction({
+      action,
+      ownerMessages: this.ownerMessagesForReview(msg),
+      cwd,
+      environment: this.config.autoMode?.environment,
+      ...(options?.review?.outside ? { outside: options.review.outside } : {}),
+      ...(call ? { call } : {}),
+      ...(steps.length ? { steps } : {}),
+      ...(triage?.facts.length ? { facts: triage.facts } : {}),
+    }, (system, user, maxOutputTokens) => this.reviewerCall(system, user, maxOutputTokens));
+    audit(verdict.allow ? 'auto.allowed' : 'auto.blocked', { who: channelType, by: 'auto', detail: `${what}${verdict.allow ? '' : ` — ${verdict.category ? `${verdict.category}: ` : ''}${verdict.reason}`}` });
+    logger.info({ allow: verdict.allow, stage: verdict.stage, category: verdict.category, what }, 'Auto mode decided');
+    if (verdict.allow) {
+      this.autoBlocks.record(this.turn()?.laneKey ?? channelType, true);
+      return 'yes';
+    }
+    noteAutoBlock(action, verdict);
+    if (this.autoBlocks.record(this.turn()?.laneKey ?? channelType, false)) {
+      // Blocked again and again: stop rather than keep trying (the owner changes the mode or the request).
+      noteAutoBlock(action, { allow: false, reason: 'Auto mode blocked several actions in this task, so the task was stopped. Switch to Ask Me with /permissions to approve them yourself, or ask for something else.', stage: 2 });
+      const turn = this.turn();
+      if (turn?.abort) { turn.abortReason = 'stopped'; turn.abort.abort(); }
+    }
+    return 'no';
+  }
+
+  /** Save the task's journal (ADR-054) and, on the owner's own screens, offer to undo it. */
+  private afterTaskJournal(msg: ChannelMessage): void {
+    let task;
+    try { task = finishTaskJournal(); } catch (err) { logger.warn({ err }, 'Undo: could not finish the task journal'); return; }
+    if (!task) return;
+    const summary = describeTask(task);
+    const channel = this.channels.get(msg.channelType as never);
+    if (channel instanceof WebChannel) channel.sendUndoAvailable({ id: task.id, title: task.title, summary }, msg.channelId);
+    else if (channel instanceof CLIChannel) channel.sendSystemNotice(`↺ ${summary} · /undo to undo`);
+  }
+
+  /** Auto mode applies to the calling turn: the owner's own surface, with Auto saved (ADR-053). */
+  private inAutoMode(): boolean {
+    if (loadPermissionMode() !== 'auto') return false;
+    const p = this.capabilities.permissions;
+    const channelType = p.getCurrentChannelType();
+    return (channelType === 'cli' || channelType === 'web') && p.getCurrentSenderRole() !== 'member';
+  }
+
+  /** The owner's own words in this chat, oldest first, ending with the current message. */
+  private ownerMessagesForReview(msg: ChannelMessage | null): string[] {
+    if (!msg) return [];
+    const out: string[] = [];
+    try {
+      const external = msg.channelType === 'cli' ? 'current' : typeof msg.metadata?.externalConversationId === 'string' ? msg.metadata.externalConversationId : msg.channelId;
+      const sessionId = sessionOf(msg) ?? this.sessions.getByBinding(msg.channelType, external)?.id;
+      if (sessionId) {
+        for (const m of this.sessions.get(sessionId).messages) {
+          if (m.kind !== 'message' || m.role !== 'user' || m.metadata?.senderRole === 'member') continue;
+          if (m.externalMessageId === msg.id) continue;
+          out.push(m.content);
+        }
+      }
+    } catch (err) {
+      logger.debug({ err }, 'Chat history unavailable for Auto mode');
+    }
+    out.push(msg.content);
+    return out.slice(-8);
+  }
+
+  /** One reviewer call on the model the owner chose (autoMode.model, else the chat default), counted in the budget. */
+  private async reviewerCall(system: string, user: string, maxOutputTokens: number): Promise<string> {
+    const named = this.config.autoMode?.provider?.trim();
+    const provider = (named && this.providers.getUsable?.(named)) || this.providers.getDefault();
+    const result = await generateText({ model: provider.getModelInstance() as Parameters<typeof generateText>[0]['model'], system, messages: [{ role: 'user', content: user }], maxOutputTokens });
+    const inputTokens = result.usage?.inputTokens ?? 0;
+    const outputTokens = result.usage?.outputTokens ?? 0;
+    this.tokenBudget.recordUsage({ provider: provider.name, model: provider.getModel(), inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, channelType: 'internal', agentId: this.config.cloud.agentId || undefined });
+    return result.text;
+  }
+
   /** One small model call: does this message ask for a full research article? */
   private async wantsResearch(text: string): Promise<boolean> {
     let model: ReturnType<ReturnType<ProviderRegistry['getDefault']>['getModelInstance']>;
@@ -2935,9 +3058,14 @@ export class Agent {
       // What untrusted content this turn reads, starting clean (ADR-044).
       claimExposureForTurn();
       noteMessageExposure(msg);
+      // What Mercury did this turn, for Auto mode's reviewer (ADR-053).
+      claimAutoStepsForTurn();
+      // What this task changes, so the owner can undo it (ADR-054). Not for bots or scheduled runs.
+      if (msg.channelType !== 'internal' && !msg.content.trim().startsWith('/')) beginTaskJournal({ title: msg.content, channelType: msg.channelType, channelId: msg.channelId });
       try {
         await this.runQueuedItem(item);
       } finally {
+        this.afterTaskJournal(msg);
         this.rememberLaneCwd(laneKey, this.capabilities.getCwd());
         // However the turn ended (reply, error, stop), its streamed text is no longer "live".
         const ch = this.channels.getChannelForMessage(msg);
@@ -3568,15 +3696,16 @@ export class Agent {
     const blocks: string[] = [];
     this.lastInjectedBeliefIds = [];
     if (this.userMemory) {
-      // Beliefs relevant to this message (ADR-026): up to 5 held/confirmed
-      // ones, with confidence, so the model can lean on them and the next
+      // Beliefs relevant to this message (ADR-026): up to 8 held/confirmed
+      // ones (fewer as the day's budget runs out), with confidence, so the model can lean on them and the next
       // turn can credit them as "acted on without objection".
       try {
         const words = ownerWords(msg.content);
         const selfAsk = asksAboutSelf(words);
+        this.syncEmbedder();
         const relevant = selfAsk
           ? this.userMemory.beliefs.strongest(12)
-          : this.userMemory.beliefs.searchRelevant(words, 5);
+          : await this.userMemory.relevantBeliefs(words, beliefsForBudget(this.tokenBudget.getUsagePercentage()));
         if (relevant.length > 0) {
           // Only sure beliefs earn "acted on without objection" credit;
           // a candidate the model happened to see proves nothing yet.
@@ -3799,6 +3928,13 @@ export class Agent {
         return;
       }
 
+      // Undo changes the owner's files: never for a member of a group chat (ADR-054).
+      if (/^\/undo\b/i.test(trimmed) && msg.senderRole === 'member') {
+        const ch = this.channels.get(msg.channelType as never);
+        if (ch) await ch.send('Only the owner can undo tasks.', msg.channelId);
+        this.lifecycle.transition('idle');
+        return;
+      }
       if (await this.handleChatCommand(trimmed, msg.channelType, msg.channelId)) {
         this.lifecycle.transition('idle');
         return;
@@ -4401,7 +4537,7 @@ export class Agent {
                       }, 'Mercury Autopilot: productive iteration detected — continuing');
                     } else if (analysis.verdict === 'suspicious') {
                       // Suspicious but not definitively stuck — observe further
-                      if (this.capabilities.permissions.isAutoApproveAll()) {
+                      if (this.capabilities.permissions.isAutoApproveAll() || this.inAutoMode()) {
                         selfCheckCount++;
                         if (selfCheckCount >= MAX_SELF_CHECKS) {
                           // Escalate: ask AI for final verdict
@@ -4438,7 +4574,7 @@ export class Agent {
                       }
                     } else {
                       // verdict === 'stuck'
-                      if (this.capabilities.permissions.isAutoApproveAll()) {
+                      if (this.capabilities.permissions.isAutoApproveAll() || this.inAutoMode()) {
                         logger.warn({ tool: analysis.tool, count: analysis.count, diversity: analysis.paramDiversity, successRate: analysis.successRate }, 'Mercury Autopilot: stuck loop detected');
                         await channel.send(`☿ **Mercury Autopilot** · ${analysis.tool} is stuck (${analysis.count} calls, ${Math.round(analysis.paramDiversity * 100)}% diversity, ${Math.round(analysis.successRate * 100)}% success). Stopping this path.`, msg.channelId).catch((e) => logger.warn({ e }, 'channel send failed'));
                         loopAbortController.abort();
@@ -5030,7 +5166,8 @@ export class Agent {
             this.markProgress('Waiting for your decision...');
             this.pushLiveActivity('Waiting for your decision', 'continuation requires approval');
             const reason = `Mercury has already made ${continuationAttempt} automatic continuation attempts without completing the task (the runaway backstop).`;
-            const shouldContinue = channel && msg.channelType !== 'internal'
+            // Auto mode never asks (ADR-053): the backstop stops and says so.
+            const shouldContinue = channel && msg.channelType !== 'internal' && !this.inAutoMode()
               ? await channel.askToContinue(
                 `${reason} Existing files and completed tool work have been preserved. Continue with another inspected attempt?`,
                 msg.channelId,
@@ -5965,6 +6102,18 @@ export class Agent {
     };
   }
   private warnedLearningProvider = false;
+
+  /**
+   * Meaning-based recall follows the chat provider (ADR-055): re-resolved per
+   * turn so a /models switch or a config reload takes effect; a no-op when
+   * the embedder did not change.
+   */
+  private syncEmbedder(): void {
+    if (!this.userMemory) return;
+    let current: string | undefined;
+    try { current = this.providers.getDefault().name; } catch { current = undefined; }
+    this.userMemory.setEmbedder(resolveEmbedder(this.config, current));
+  }
 
   /** Suggestions for a new chat (learning/suggestions.ts): refreshed from the heartbeat, a few times a day at most. */
   readonly suggestions = new SuggestionEngine({

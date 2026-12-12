@@ -7,8 +7,15 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,7 +50,9 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.EditNote
+import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Menu
@@ -195,12 +204,19 @@ fun ConversationScreen(
   // A new chat: ready to type.
   // A new chat opens with the keyboard down (as ChatGPT and Grok do), so the mark, greeting and
   // quick actions are seen; tapping the box brings the keyboard.
-  // New content keeps the newest in view while you're at the bottom (the list is reversed).
-  val liveSize = ui.live?.items?.size ?: 0
-  LaunchedEffect(ui.messages.size, ui.streaming.length / 160, liveSize) {
-    if (list.firstVisibleItemIndex <= 1) list.animateScrollToItem(0)
+  // Following the newest: on while you're at the bottom, off the moment you drag the chat, on again
+  // when you come back to the bottom (or send). While it's off nothing moves what you're reading.
+  val follow = remember { mutableStateOf(true) }
+  LaunchedEffect(list) {
+    list.interactionSource.interactions.collect { if (it is DragInteraction.Start) follow.value = false }
   }
-  val atEnd by remember { derivedStateOf { list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset < 200 } }
+  LaunchedEffect(list) {
+    snapshotFlow { list.isScrollInProgress }.collect { scrolling -> if (!scrolling && !list.canScrollForward) follow.value = true }
+  }
+  // Something you sent: back to the bottom.
+  val lastMine = ui.messages.lastOrNull { it.role == "user" }?.id
+  LaunchedEffect(lastMine) { if (lastMine != null) follow.value = true }
+  val atEnd by remember { derivedStateOf { !list.canScrollForward } }
   val empty = ui.loaded && ui.messages.isEmpty() && !ui.busy
 
   Scaffold(
@@ -210,8 +226,13 @@ fun ConversationScreen(
       // the chat's name (tap: Rename, Save, Delete) with what it's doing, and in Code the project
       // folder the turns work in (as Mercury Desktop's Code view shows it). No surface behind it:
       // the chat scrolls up under the buttons and pill, which carry their own small fills.
+      // A backdrop that fades out below the buttons: the status bar and the bar stay readable while
+      // the chat scrolls under them.
+      val bg = MaterialTheme.colorScheme.background
       Row(
-        Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 12.dp, vertical = 6.dp),
+        Modifier.fillMaxWidth()
+          .background(Brush.verticalGradient(0f to bg, 0.8f to bg.copy(alpha = 0.92f), 1f to bg.copy(alpha = 0f)))
+          .statusBarsPadding().padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.Top,
       ) {
         sh.mercuryagent.ui.chats.RoundButton(Icons.Outlined.DragHandle, "Open chats and settings", onClick = onMenu)
@@ -273,7 +294,8 @@ fun ConversationScreen(
       }
     },
     bottomBar = {
-      Column(Modifier.imePadding().navigationBarsPadding()) {
+      // Solid behind the box and down to the keyboard or the screen's edge: the chat never shows below it.
+      Column(Modifier.background(MaterialTheme.colorScheme.background).imePadding().navigationBarsPadding()) {
         Column(Modifier.padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
           ui.plan?.let { PlanCard(it, ui.busy, ui.threadId) }
           ownerTasks()
@@ -300,14 +322,14 @@ fun ConversationScreen(
           onPick = { vm.useSuggestion(it); runCatching { focus.requestFocus() } },
           modifier = Modifier.padding(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding()),
         )
-        else -> MessageList(vm, ui, list, PaddingValues(top = padding.calculateTopPadding() + 8.dp, bottom = padding.calculateBottomPadding() + 12.dp))
+        else -> MessageList(vm, ui, list, follow, PaddingValues(top = padding.calculateTopPadding() + 8.dp, bottom = padding.calculateBottomPadding() + 12.dp))
       }
       AnimatedVisibility(
         !atEnd && ui.messages.isNotEmpty(), enter = scaleIn() + fadeIn(), exit = scaleOut() + fadeOut(),
         modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = padding.calculateBottomPadding() + 12.dp),
       ) {
         Surface(
-          onClick = { scope.launch { list.animateScrollToItem(0) } }, shape = CircleShape, shadowElevation = 3.dp,
+          onClick = { follow.value = true }, shape = CircleShape, shadowElevation = 3.dp,
           color = MaterialTheme.colorScheme.surface, border = BorderStroke(1.dp, Mercury.colors.line), modifier = Modifier.size(40.dp),
         ) { Box(contentAlignment = Alignment.Center) { Icon(Icons.Outlined.KeyboardArrowDown, "Jump to latest") } }
       }
@@ -360,29 +382,54 @@ private sealed interface RowItem {
   data object Live : RowItem { override val key = "live" }
   data object Media : RowItem { override val key = "pending-media" }
   data class Note(val n: Notice) : RowItem { override val key = "notice" }
+  data object Undo : RowItem { override val key = "undo" }
 }
 
 @Composable
-private fun MessageList(vm: ConversationViewModel, ui: ConversationState, list: LazyListState, padding: PaddingValues) {
+private fun MessageList(vm: ConversationViewModel, ui: ConversationState, list: LazyListState, follow: androidx.compose.runtime.MutableState<Boolean>, padding: PaddingValues) {
+  UndoDialog(ui, onConfirm = vm::confirmUndo, onDismiss = vm::cancelUndo)
   val days = remember(ui.messages) { DaySeparators.make(ui.messages) }
   val rows = buildList {
     ui.messages.forEach { m -> days[m.id]?.let { add(RowItem.Day(it, "day:${m.id}")) }; add(RowItem.Msg(m)) }
     if (ui.live != null && ui.busy) add(RowItem.Live)
     if (ui.pendingMedia.isNotEmpty()) add(RowItem.Media)
     ui.notice?.let { add(RowItem.Note(it)) }
-  }.asReversed()
-  LazyColumn(state = list, reverseLayout = true, contentPadding = padding, modifier = Modifier.fillMaxSize()) {
+    if (!ui.busy && (ui.undo != null || ui.undoResult != null)) add(RowItem.Undo)
+  }
+  // Top to bottom, so text arriving at the end never moves what's above it. While following, any
+  // growth (a streamed word, a new row, the keyboard opening) is followed to the end at once. The
+  // list stays invisible until it first sits at the end, so a long chat doesn't flash its start.
+  var ready by remember { mutableStateOf(false) }
+  LaunchedEffect(list) {
+    snapshotFlow { follow.value && list.canScrollForward }.collect { behind ->
+      if (behind) list.toEnd()
+      ready = true
+    }
+  }
+  LazyColumn(state = list, contentPadding = padding, modifier = Modifier.fillMaxSize().graphicsLayer { alpha = if (ready) 1f else 0f }) {
     items(rows.size, key = { rows[it].key }, contentType = { rows[it]::class }) { i ->
-      val mod = Modifier.padding(horizontal = 16.dp, vertical = 9.dp).animateItem()
+      // Fade rows in and out, but don't slide them: a row that grows every frame (the streaming
+      // reply) restarts its slide each time and ends up drawn over its neighbours.
+      val mod = Modifier.padding(horizontal = 16.dp, vertical = 9.dp).animateItem(placementSpec = null)
       when (val r = rows[i]) {
         is RowItem.Day -> DaySeparator(r.label, mod)
         is RowItem.Msg -> MessageRow(r.m, ui.traces[r.m.id], onEdit = vm::edit, onError = vm::showError, modifier = mod)
         RowItem.Live -> ui.live?.let { LiveTurn(ui, it, mod) }
         RowItem.Media -> PendingMediaList(ui, mod)
         is RowItem.Note -> NoticeRow(r.n, onDismiss = vm::dismissNotice, modifier = mod)
+        RowItem.Undo -> UndoRow(ui, onUndo = vm::askUndo, modifier = mod)
       }
     }
   }
+}
+
+/** To the very end of the list, in one go (no frame in between). */
+private suspend fun LazyListState.toEnd() {
+  val n = layoutInfo.totalItemsCount
+  if (n == 0) return
+  val lastShown = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+  if (lastShown < n - 1) scrollToItem(n - 1)
+  scrollBy(1_000_000f)
 }
 
 /** The turn that's running: its timeline, then the one status line, ticking every second. */
@@ -426,6 +473,41 @@ private fun NoticeRow(n: Notice, onDismiss: () -> Unit, modifier: Modifier) {
     Text(n.text, style = MaterialTheme.typography.bodySmall, color = if (n.warning) Mercury.colors.amber else Mercury.colors.ink3, modifier = Modifier.weight(1f))
     TextButton(onClick = onDismiss) { Text("Dismiss", color = Mercury.colors.ink3) }
   }
+}
+
+/**
+ * Under a finished task that changed files: "3 files changed · Undo changes" (ADR-054). Undo shows
+ * what it will put back first (UndoDialog); afterwards, what it did.
+ */
+@Composable
+private fun UndoRow(ui: ConversationState, onUndo: () -> Unit, modifier: Modifier) {
+  Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Icon(Icons.Outlined.History, null, Modifier.size(16.dp), tint = Mercury.colors.ink3)
+    val result = ui.undoResult
+    val offer = ui.undo
+    if (result != null) {
+      Text(result, style = MaterialTheme.typography.bodySmall, color = Mercury.colors.ink3, modifier = Modifier.weight(1f))
+    } else if (offer != null) {
+      Text("${offer.summary} ·", style = MaterialTheme.typography.bodySmall, color = Mercury.colors.ink3)
+      TextButton(onClick = onUndo, enabled = !ui.undoing) {
+        if (ui.undoing) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+        Text("Undo changes", color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(start = if (ui.undoing) 6.dp else 0.dp))
+      }
+    }
+  }
+}
+
+/** What undoing the task would do, to confirm. */
+@Composable
+private fun UndoDialog(ui: ConversationState, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+  val plan = ui.undoPlan ?: return
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text("Undo this task's changes?") },
+    text = { Text("$plan\n\nFiles changed again since then are left as they are.", modifier = Modifier.verticalScroll(rememberScrollState())) },
+    confirmButton = { TextButton(onClick = onConfirm) { Text("Undo changes", color = MaterialTheme.colorScheme.error) } },
+    dismissButton = { TextButton(onClick = onDismiss) { Text("Keep them") } },
+  )
 }
 
 /** A message that was only files: the files say it, not "(Attached: …)". */
@@ -475,13 +557,13 @@ private fun MessageRow(m: ChatMessage, trace: TurnTrace?, onEdit: (String) -> Un
         Icon(Icons.Outlined.StopCircle, null, Modifier.size(16.dp), tint = Mercury.colors.ink3)
         Text("Stopped", style = MaterialTheme.typography.bodySmall, color = Mercury.colors.ink3)
       }
-      if (m.artifacts.isNotEmpty()) ReplyMedia(m.artifacts, fresh = Reveal.isFresh(m), onError = onError)
+      if (m.artifacts.isNotEmpty()) ReplyMedia(m.artifacts, fresh = Reveal.isFresh(m))
       if (m.content.isNotBlank()) ReplyActions(m)
     }
   }
 }
 
-/** Under a finished reply: copy it, share it, and what it cost (a bottom sheet). */
+/** Under a finished reply: copy it, share it, report it, and what it cost (a bottom sheet). */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ReplyActions(m: ChatMessage) {
@@ -490,6 +572,7 @@ private fun ReplyActions(m: ChatMessage) {
   val context = LocalContext.current
   var copied by remember { mutableStateOf(false) }
   var info by remember { mutableStateOf(false) }
+  var report by remember { mutableStateOf(false) }
   LaunchedEffect(copied) { if (copied) { delay(1600); copied = false } }
   val tint = Mercury.colors.ink3
   // IconButtons carry 12dp of padding: the row moves left so its icons line up with the text.
@@ -504,6 +587,27 @@ private fun ReplyActions(m: ChatMessage) {
       val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, m.content)
       context.startActivity(Intent.createChooser(send, null))
     }) { Icon(Icons.Outlined.Share, "Share", Modifier.size(18.dp), tint = tint) }
+    // Google Play's AI-generated content policy: a way to report an offensive or harmful reply.
+    IconButton(onClick = { report = true }) { Icon(Icons.Outlined.Flag, "Report this reply", Modifier.size(18.dp), tint = tint) }
+    if (report) AlertDialog(
+      onDismissRequest = { report = false },
+      title = { Text("Report this reply?") },
+      text = { Text("If this reply is offensive, harmful or wrong, tell Cosmic Stack. Your email app opens with the reply in it; nothing is sent until you send it.") },
+      confirmButton = {
+        TextButton(onClick = {
+          report = false
+          val body = "What's wrong with this reply:\n\n\n---\nThe reply:\n${m.content.take(4000)}"
+          val mail = Intent(Intent.ACTION_SENDTO, android.net.Uri.parse("mailto:"))
+            .putExtra(Intent.EXTRA_EMAIL, arrayOf("mercury@cosmicstack.org"))
+            .putExtra(Intent.EXTRA_SUBJECT, "Report: a Mercury reply")
+            .putExtra(Intent.EXTRA_TEXT, body)
+          runCatching { context.startActivity(mail) }.onFailure {
+            context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/cosmicstack-labs/mercury-agent/issues/new")))
+          }
+        }) { Text("Report") }
+      },
+      dismissButton = { TextButton(onClick = { report = false }) { Text("Cancel") } },
+    )
     m.usage?.let { u ->
       IconButton(onClick = { info = true }) { Icon(Icons.Outlined.Info, "Details", Modifier.size(18.dp), tint = tint) }
       if (info) ModalBottomSheet(onDismissRequest = { info = false }) {

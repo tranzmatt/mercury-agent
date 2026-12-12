@@ -222,6 +222,7 @@ const PROVIDER_OPTIONS: Array<{ key: ProviderName; label: string }> = [
   { key: 'ollamaCloud', label: 'Ollama Cloud' },
   { key: 'ollamaLocal', label: 'Ollama Local' },
   { key: 'atomicChat', label: 'Atomic Chat' },
+  { key: 'rapidMlx', label: 'Rapid-MLX' },
   { key: 'openaiCompat', label: 'OpenAI Compilations' },
   { key: 'openrouter', label: 'OpenRouter' },
   { key: 'mimo', label: 'MiMo (Xiaomi)' },
@@ -567,13 +568,19 @@ async function promptLmStudioModelSelection(config: MercuryConfig, isReconfig: b
   }
 }
 
-async function promptAtomicChatModelSelection(config: MercuryConfig, isReconfig: boolean): Promise<{ baseUrl?: string; model?: string; skipped: boolean }> {
-  const existingConfig = config.providers.atomicChat;
-  const defaultBaseUrl = existingConfig.baseUrl || 'http://127.0.0.1:1337/v1';
+async function promptLocalOpenAIModelSelection(
+  config: MercuryConfig,
+  provider: 'atomicChat' | 'rapidMlx',
+  isReconfig: boolean,
+): Promise<{ baseUrl?: string; model?: string; skipped: boolean }> {
+  const label = getProviderLabel(provider);
+  const existingConfig = config.providers[provider];
+  const defaultBaseUrl = existingConfig.baseUrl
+    || (provider === 'atomicChat' ? 'http://127.0.0.1:1337/v1' : 'http://127.0.0.1:8000/v1');
 
   const baseUrlPrompt = isReconfig && existingConfig.baseUrl
-    ? chalk.white(`  Atomic Chat base URL [${existingConfig.baseUrl}]: `)
-    : chalk.white(`  Atomic Chat base URL [${defaultBaseUrl}]: `);
+    ? chalk.white(`  ${label} base URL [${existingConfig.baseUrl}]: `)
+    : chalk.white(`  ${label} base URL [${defaultBaseUrl}]: `);
   const baseUrlInput = await ask(baseUrlPrompt);
   if (baseUrlInput.toLowerCase() === 'none') {
     if (isReconfig && existingConfig.baseUrl) {
@@ -591,11 +598,11 @@ async function promptAtomicChatModelSelection(config: MercuryConfig, isReconfig:
     return { skipped: true };
   }
 
-  console.log(chalk.dim('  Fetching Atomic Chat models...'));
+  console.log(chalk.dim(`  Fetching ${label} models...`));
   try {
-    const catalog = await fetchProviderModelCatalog('atomicChat', withBaseUrl(existingConfig, baseUrl));
+    const catalog = await fetchProviderModelCatalog(provider, withBaseUrl(existingConfig, baseUrl));
     const model = await chooseProviderModel(
-      'Atomic Chat',
+      label,
       catalog.recommendedModel,
       catalog.models,
     );
@@ -603,12 +610,12 @@ async function promptAtomicChatModelSelection(config: MercuryConfig, isReconfig:
   } catch (error) {
     const message = error instanceof ProviderModelFetchError
       ? error.message
-      : 'Mercury could not fetch Atomic Chat models.';
+      : `Mercury could not fetch ${label} models.`;
     console.log(chalk.yellow(`  ${message}`));
-    console.log(chalk.dim('  Make sure Atomic Chat is running and a model is loaded, or enter the model id manually.'));
-    console.log(chalk.dim('  You can run `mercury doctor` later after starting Atomic Chat.'));
+    console.log(chalk.dim(`  Make sure ${label} is running and a model is loaded, or enter the model id manually.`));
+    console.log(chalk.dim(`  You can run \`mercury doctor\` later after starting ${label}.`));
 
-    const manualModel = await ask(chalk.white('  Atomic Chat model id (Enter to skip Atomic Chat for now): '));
+    const manualModel = await ask(chalk.white(`  ${label} model id (Enter to skip ${label} for now): `));
     if (!manualModel) {
       return { skipped: true };
     }
@@ -1574,12 +1581,12 @@ async function configure(existingConfig?: MercuryConfig): Promise<void> {
         continue;
       }
 
-      if (provider === 'atomicChat') {
-        const result = await promptAtomicChatModelSelection(config, isReconfig);
+      if (provider === 'atomicChat' || provider === 'rapidMlx') {
+        const result = await promptLocalOpenAIModelSelection(config, provider, isReconfig);
         if (!result.skipped && result.baseUrl && result.model) {
-          config.providers.atomicChat.baseUrl = result.baseUrl;
-          config.providers.atomicChat.model = result.model;
-          config.providers.atomicChat.enabled = true;
+          config.providers[provider].baseUrl = result.baseUrl;
+          config.providers[provider].model = result.model;
+          config.providers[provider].enabled = true;
         }
         continue;
       }
@@ -2197,16 +2204,15 @@ async function configure(existingConfig?: MercuryConfig): Promise<void> {
   // (terminal, attached terminal, dashboard). /permissions changes it later.
   console.log('');
   const currentMode = loadPermissionMode();
+  const { PERMISSION_MODE_CHOICES, PERMISSION_MODE_LABEL } = await import('./capabilities/permission-mode-store.js');
   const permissionChoice = await selectWithArrowKeys(
-    currentMode ? `Permissions (now: ${currentMode === 'allow-all' ? 'Allow All' : 'Ask Me'})` : 'How should Mercury handle risky actions?',
-    [
-      { value: 'ask-me', label: 'Ask Me — confirm before it writes files or runs commands' },
-      { value: 'allow-all', label: 'Allow All — just do it (blocked commands stay blocked)' },
-    ],
+    currentMode ? `Permissions (now: ${PERMISSION_MODE_LABEL[currentMode]})` : 'How should Mercury handle risky actions?',
+    // Auto first (recommended); the current mode first when there is one, so Enter keeps it.
+    [...PERMISSION_MODE_CHOICES].sort((a, b) => Number(b.value === currentMode) - Number(a.value === currentMode)).map((o) => ({ ...o })),
   );
-  const permissionMode = permissionChoice === 'allow-all' ? 'allow-all' : 'ask-me';
+  const permissionMode = permissionChoice === 'allow-all' || permissionChoice === 'ask-me' || permissionChoice === 'auto' ? permissionChoice : 'auto';
   savePermissionMode(permissionMode);
-  console.log(chalk.dim(`  ${permissionMode === 'allow-all' ? 'Allow All' : 'Ask Me'} saved · change any time with /permissions`));
+  console.log(chalk.dim(`  ${PERMISSION_MODE_LABEL[permissionMode]} saved · change any time with /permissions`));
 
   saveConfig(config);
 
@@ -3680,7 +3686,7 @@ async function runAgent(isDaemon: boolean = false): Promise<void> {
       provider: getProviderLabel(current.name as ProviderName),
       model: current.model,
       mode: agent.programmingMode.getState(),
-      permission: webChannel.getSettings().bypassPermissions ? 'allow-all' : 'ask-me',
+      permission: webChannel.getSettings().bypassPermissions ? 'allow-all' : loadPermissionMode() === 'auto' ? 'auto' : 'ask-me',
       tokensUsed: tokenBudget.getDailyUsed(),
       tokenBudget: tokenBudget.getBudget(),
       desktop: liveStatus.desktop,
@@ -3888,15 +3894,21 @@ async function runAgent(isDaemon: boolean = false): Promise<void> {
     return 'no';
   });
 
+  // Auto mode (ADR-053): the reviewer answers where the owner would be asked. A web chat that is
+  // in Allow All answers yes itself, so the reviewer stays out of it.
+  capabilities.permissions.setAutoReviewer(async (prompt, options) => {
+    if (capabilities.permissions.getCurrentChannelType() === 'web' && !options?.alwaysAsk && webChannel?.isPermissionBypassed(capabilities.getChannelContext().channelId)) return null;
+    return agentRef.current ? agentRef.current.reviewForAutoMode(prompt, options) : null;
+  });
+
   if (tgChannel) {
     tgChannel.setOnPermissionMode((mode, chatId) => {
       if (mode === 'allow-all') {
-        capabilities.permissions.setAutoApproveAll(true);
-        capabilities.permissions.addTempScope('/', true, true);
+        capabilities.permissions.setAllowAll(true);
         logger.info({ chatId }, 'Telegram: Allow All mode set for session');
       } else {
         // Switching back used to be ignored: Allow All stayed on until restart.
-        capabilities.permissions.setAutoApproveAll(false);
+        capabilities.permissions.setAllowAll(false);
         logger.info({ chatId }, 'Telegram: Ask Me mode set for session');
       }
     });
@@ -3905,12 +3917,11 @@ async function runAgent(isDaemon: boolean = false): Promise<void> {
   if (sigChannel) {
     sigChannel.setOnPermissionMode((mode) => {
       if (mode === 'allow-all') {
-        capabilities.permissions.setAutoApproveAll(true);
-        capabilities.permissions.addTempScope('/', true, true);
+        capabilities.permissions.setAllowAll(true);
         logger.info('Signal: Allow All mode set for session');
       } else {
         // Switching back used to be ignored: Allow All stayed on until restart.
-        capabilities.permissions.setAutoApproveAll(false);
+        capabilities.permissions.setAllowAll(false);
         logger.info('Signal: Ask Me mode set for session');
       }
     });
@@ -3988,11 +3999,10 @@ async function runAgent(isDaemon: boolean = false): Promise<void> {
     const mode = cliChannel && process.stdout.isTTY
       ? await cliChannel.askPermissionMode(savedMode ?? undefined)
       : savedMode ?? 'ask-me';
-    if ((mode === 'allow-all' || mode === 'ask-me') && process.stdout.isTTY) savePermissionMode(mode);
-    cliChannel?.setPermissionModeStatus(mode === 'allow-all' ? 'allow-all' : 'ask-me');
+    if ((mode === 'auto' || mode === 'allow-all' || mode === 'ask-me') && process.stdout.isTTY) savePermissionMode(mode);
+    cliChannel?.setPermissionModeStatus(mode);
     if (mode === 'allow-all') {
-      capabilities.permissions.setAutoApproveAll(true);
-      capabilities.permissions.addTempScope('/', true, true);
+      capabilities.permissions.setAllowAll(true);
     }
   } else {
     // Listener first: a second terminal attaches the moment the daemon is
@@ -4341,6 +4351,12 @@ program
       const { checkKeyShapes } = await import('./providers/key-shape.js');
       const warnings = checkKeyShapes(loadConfig().providers as unknown as Record<string, { apiKey?: string; enabled?: boolean }>);
       for (const w of warnings) console.log(chalk.yellow(`  ⚠ ${w.provider} API key looks wrong: ${w.problem}. Fix it with \`mercury doctor\` → providers, or in ~/.mercury/mercury.yaml.`));
+    }
+    {
+      // An unpatched runtime is the one advisory no config can work around (#227).
+      const { runtimeSecurityWarning } = await import('./utils/runtime-advisory.js');
+      const warning = runtimeSecurityWarning();
+      if (warning) console.log(chalk.yellow(`  ⚠ ${warning}`));
     }
     if (opts.platform) {
       runPlatformDoctor();

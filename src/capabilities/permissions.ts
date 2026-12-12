@@ -9,6 +9,7 @@ import { isReadOnlySegment, shellPaths, stripHeredocs } from './shell-paths.js';
 import { logger } from '../utils/logger.js';
 import { redactSecrets } from '../utils/redact.js';
 import { BLOCKED_COMMANDS } from './shell/blocklist.js';
+import { blocklistView, markSubstitutions } from './shell/normalize.js';
 import { classifyGws, setsGwsCredentials, type GwsCommand } from './shell/gws.js';
 import {
   evaluateArgvPolicy,
@@ -26,6 +27,15 @@ import {
   type ContextScope,
   type TurnOverlay,
 } from './permission-context.js';
+
+/**
+ * `path` is `base` or inside it. A base that already ends in a separator
+ * (the root, `/` or `C:\\`) is used as is: adding another one made the
+ * root scope match nothing.
+ */
+export function isInsidePath(path: string, base: string): boolean {
+  return path === base || path.startsWith(base.endsWith(sep) ? base : base + sep);
+}
 
 /** `ctx` with an internal turn's allow-all grant applied (origin `turn` unless the owner already allowed all). */
 function applyTurnGrant(ctx: PermissionContext, grant: { scopes: ContextScope[] } | null): PermissionContext {
@@ -45,7 +55,16 @@ export type { PermissionContext } from './permission-context.js';
 /** Owner-only approvals must not be answered by a channel's Allow All mode. */
 export interface AskOptions {
   alwaysAsk?: boolean;
+  /**
+   * For Auto mode (ADR-053): the action without the outside content that a
+   * prompt may quote. The injection guard sets it so the reviewer sees the
+   * call and a flag, never the text that may be trying to steer it.
+   */
+  review?: { action: string; outside?: { suspicious: boolean; leak?: string } };
 }
+
+/** Auto mode's decision for one question: 'yes' / 'no', or null when Auto mode doesn't apply here. */
+export type AutoReviewer = (prompt: string, options?: AskOptions) => Promise<'yes' | 'no' | null>;
 
 /**
  * Arguments as the owner sees them in an approval prompt. Up to 4,000
@@ -399,6 +418,11 @@ export function splitShellSegments(command: string): string[] {
     if (ch === '|' && next === '|') { flush(); i += 2; continue; }
     if (ch === '&' && next === '&') { flush(); i += 2; continue; }
     if (ch === '|') { flush(); i++; continue; }
+    // An `&` inside a redirection belongs to it, as the shell reads it: `2>&1`,
+    // `>&2`, `<&3`, `&>log`, `&>>log`. Splitting there made a phantom command
+    // ("1", ">log") out of the most common redirection there is. What follows
+    // `>&` or `&>` is a file or a descriptor to the shell, never a command.
+    if (ch === '&' && (/[<>]$/.test(buf) || next === '>')) { buf += ch; i++; continue; }
     if (ch === '&') { flush(); i++; continue; }
 
     buf += ch;
@@ -414,6 +438,12 @@ export class PermissionManager {
   private manifest: PermissionsManifest;
   private readonly cwd: string;
   private askHandler?: (prompt: string, options?: AskOptions) => Promise<string>;
+  private autoReviewer?: AutoReviewer;
+
+  /** Auto mode's reviewer (ADR-053), consulted before anyone is asked. */
+  setAutoReviewer(reviewer: AutoReviewer | undefined): void {
+    this.autoReviewer = reviewer;
+  }
   private approvedMcpResourcesByContext = new Map<string, Set<string>>();
   private turnAnswers: Array<{ action: string; answer: 'yes' | 'no' | 'always' }> = [];
   /**
@@ -657,6 +687,9 @@ export class PermissionManager {
       // The owner already said yes to this very call at the injection guard
       // (ADR-044): the tool's own approval doesn't ask a second time.
       if (ownerApprovedThisCall()) return 'yes';
+      // Auto mode (ADR-053): the reviewer answers instead of the owner, and never with "always".
+      const auto = this.autoReviewer ? await this.autoReviewer(prompt, options) : null;
+      if (auto) return auto;
       const answer = await (options ? handler(prompt, options) : handler(prompt));
       if (answer === 'yes' || answer === 'no' || answer === 'always') {
         const action = prompt.split('\n')[0].replace(/:.*$/, '').trim().slice(0, 40) || 'action';
@@ -729,7 +762,25 @@ export class PermissionManager {
 
   /** Session-level Allow All (user choice). Inside a sub-agent it only changes that sub-agent. */
   setAutoApproveAll(value: boolean): void {
-    this.updateContext(() => ({ autoApprove: value, autoApproveOrigin: value ? 'session' : null }));
+    // Turning Allow All off also takes back the whole-disk scope it granted:
+    // leaving it meant files were still read and written without asking.
+    this.updateContext((base) => value
+      ? { autoApprove: true, autoApproveOrigin: 'session' }
+      : { autoApprove: false, autoApproveOrigin: null, scopes: base.scopes.filter((s) => !s.allowAll) });
+  }
+
+  /**
+   * The owner's Allow All: approve everything and read/write anywhere, until
+   * it is turned off. Its scope is marked `allowAll` and matches every path on
+   * every drive (on Windows, `/` resolves to the current drive's root only).
+   */
+  setAllowAll(on: boolean): void {
+    this.setAutoApproveAll(on);
+    if (!on) return;
+    const root = resolve('/');
+    this.updateContext((base) => base.scopes.some((s) => s.allowAll)
+      ? {}
+      : { scopes: [...base.scopes, { path: root, read: true, write: true, allowAll: true }] });
   }
 
   isAutoApproveAll(): boolean {
@@ -1077,14 +1128,26 @@ export class PermissionManager {
 
     // Always block dangerous commands — check each segment so an
     // auto-approved base command can't launder a chained destructive one
-    // (e.g. `echo *; rm -rf ~`).
-    for (const segment of segments) {
+    // (e.g. `echo *; rm -rf ~`). Each segment is also matched as the shell
+    // will read it (quotes removed, `/bin/rm` → `rm`, `$HOME` → `~`, the
+    // command inside `sudo`/`env`/`bash -c`/`eval`/`xargs`…), so a
+    // different spelling of a blocked command is still blocked.
+    // `${VAR}` → `$VAR` first (the splitter treats `{`/`}` as block braces),
+    // and each `$(…)` / backtick marked, so a program or target built from
+    // one reads as unknown rather than vanishing. The substituted commands
+    // themselves are checked as the segments they are.
+    const marked = markSubstitutions(trimmed.replace(/\$\{(\w+)\}/g, '$$$1'));
+    const views = [...splitShellSegments(marked), ...segments]
+      .map((segment) => blocklistView(segment, splitShellSegments));
+    const candidates = [trimmed, ...segments, ...views.flatMap((view) => view.forms)];
+    for (const candidate of candidates) {
       for (const pattern of shell.blocked) {
-        if (this.matchPattern(segment, pattern)) {
+        if (this.matchPattern(candidate, pattern)) {
           return { allowed: false, reason: `Blocked command: matches "${pattern}"`, needsApproval: false };
         }
       }
     }
+    const opaque = views.find((view) => view.opaque !== null)?.opaque ?? null;
 
     const gwsParts = /\$\(|`/.test(trimmed) ? [...segments, trimmed] : segments;
     const gwsCommands = gwsParts.map((part) => classifyGws(part)).filter((c): c is GwsCommand => c !== null);
@@ -1115,6 +1178,23 @@ export class PermissionManager {
         return { allowed: false, reason: 'Changing MCP servers or mercury.yaml from a shell command needs the owner; run it yourself in a terminal', needsApproval: false };
       }
       const answer = await this.askOwner(`Run command (changes Mercury's MCP servers or config, so it always asks): ${trimmed}`);
+      return answer === 'yes' || answer === 'always'
+        ? { allowed: true, needsApproval: false, lane: 'shell' }
+        : { allowed: false, reason: `User denied: ${trimmed}`, needsApproval: false };
+    }
+
+    // A command whose real target or program is only known when the shell
+    // runs it (`eval "$X"`, `curl … | sh`, `rm -rf $DIR`) can't be checked
+    // against the blocklist, so it is never auto-approved: Allow All and
+    // skill elevation still ask, and with nobody to ask (scheduled runs,
+    // bots) it is refused. Otherwise it takes the normal path below, which
+    // runs the working-folder check before its own prompt.
+    const nobodyToAsk = !this.askHandler || ctx.channelType === 'internal' || this.failClosed || ctx.unattended;
+    if (opaque && (nobodyToAsk || this.isGlobalAutoApproveActive() || this.isShellElevated())) {
+      if (nobodyToAsk) {
+        return { allowed: false, reason: `Not run: ${opaque}, so Mercury can't check it, and nobody can be asked here.`, needsApproval: false };
+      }
+      const answer = await this.askOwner(`Run command (${opaque}, so Mercury can't check it and always asks): ${trimmed}`);
       return answer === 'yes' || answer === 'always'
         ? { allowed: true, needsApproval: false, lane: 'shell' }
         : { allowed: false, reason: `User denied: ${trimmed}`, needsApproval: false };
@@ -1413,7 +1493,7 @@ export class PermissionManager {
     let bestLen = -1;
     for (const scope of scopes) {
       const scopeResolved = resolve(scope.path.replace(/^~/, homedir()));
-      if (resolvedPath === scopeResolved || resolvedPath.startsWith(scopeResolved + sep)) {
+      if (isInsidePath(resolvedPath, scopeResolved)) {
         if (scopeResolved.length > bestLen) {
           best = scope;
           bestLen = scopeResolved.length;
@@ -1456,8 +1536,10 @@ export class PermissionManager {
 
   private findTempScope(resolvedPath: string): ContextScope | undefined {
     for (const scope of this.ctx().scopes) {
+      // Allow All's grant is every path: on Windows `/` is only the current drive.
+      if (scope.allowAll) return scope;
       const scopeResolved = resolve(scope.path.replace(/^~/, homedir()));
-      if (resolvedPath === scopeResolved || resolvedPath.startsWith(scopeResolved + sep)) {
+      if (isInsidePath(resolvedPath, scopeResolved)) {
         return scope;
       }
     }
@@ -1489,8 +1571,9 @@ export class PermissionManager {
       (scope) => (mode === 'write' ? scope.write : scope.read),
     );
     for (const scope of granting) {
+      if ('allowAll' in scope && scope.allowAll) return true;
       const base = this.canonicalizePath(resolve(scope.path.replace(/^~/, homedir())));
-      if (canonicalPath === base || canonicalPath.startsWith(base + sep)) {
+      if (isInsidePath(canonicalPath, base)) {
         return true;
       }
     }

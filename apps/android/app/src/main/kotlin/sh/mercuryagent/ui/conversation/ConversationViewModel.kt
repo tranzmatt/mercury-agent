@@ -26,6 +26,9 @@ import sh.mercuryagent.core.ChatThread
 import sh.mercuryagent.core.MediaAvailability
 import sh.mercuryagent.core.MediaIntent
 import sh.mercuryagent.core.MercuryClient
+import sh.mercuryagent.core.undoPlan
+import sh.mercuryagent.core.undoTask
+import sh.mercuryagent.core.undoTasks
 import sh.mercuryagent.core.permissionMode
 import sh.mercuryagent.core.setPermissionMode
 import sh.mercuryagent.core.OutgoingAttachment
@@ -104,7 +107,7 @@ class ConversationViewModel(
   val welcome = MutableStateFlow(WelcomeState())
   /** The owner's go-ahead for a change an older Mercury gates (Allow All). */
   val gate = sh.mercuryagent.ui.more.OwnerGate(client)
-  /** Ask Me / Allow All: the model sheet's Permissions and the indicator by the model pill. */
+  /** Auto / Ask Me / Allow All: the model sheet's Permissions and the indicator by the model pill. */
   val permissions = sh.mercuryagent.core.PermissionSwitch(
     load = { client.permissionMode() },
     save = { m -> gate.run { approval -> client.setPermissionMode(m, approval) } },
@@ -144,6 +147,49 @@ class ConversationViewModel(
     _ui.update { it.copy(loaded = true) }
     listen()
     catchUp(id)
+    offerUndo(id)
+  }
+
+  // MARK: Undo (ADR-054)
+
+  /** Opening a chat: offer to undo its last task, if that task is still the last thing you asked. */
+  private suspend fun offerUndo(id: String) {
+    if (_ui.value.undo != null) return
+    val last = client.undoTasks(id).firstOrNull() ?: return
+    if (last.undone || this.id != id) return
+    val yours = _ui.value.messages.lastOrNull { it.role == "user" }?.content.orEmpty()
+    if (last.title == yours.trim().split(Regex("\\s+")).joinToString(" ").take(200)) _ui.update { it.copy(undo = last) }
+  }
+
+  /** "Undo changes": fetch what it would do, to confirm. */
+  fun askUndo() {
+    val offer = _ui.value.undo ?: return
+    viewModelScope.launch {
+      _ui.update { it.copy(undoing = true) }
+      try {
+        val plan = client.undoPlan(offer.id)
+        _ui.update { it.copy(undoPlan = plan, undoing = false) }
+      } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        _ui.update { it.copy(error = e.message, undoing = false) }
+      }
+    }
+  }
+
+  fun cancelUndo() = _ui.update { it.copy(undoPlan = null) }
+
+  fun confirmUndo() {
+    val offer = _ui.value.undo ?: return
+    viewModelScope.launch {
+      _ui.update { it.copy(undoPlan = null, undoing = true) }
+      try {
+        val done = client.undoTask(offer.id)
+        _ui.update { it.copy(undoResult = done, undo = null, undoing = false) }
+      } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        _ui.update { it.copy(error = e.message, undoing = false) }
+      }
+    }
   }
 
   /** What happened while this screen wasn't watching: questions, the plan, a place in line, the live reply. */
@@ -183,7 +229,7 @@ class ConversationViewModel(
 
   fun handle(event: String, raw: String) {
     if (event == ServerEvent.RECONNECTED) { viewModelScope.launch { resync() }; return }
-    // The runtime's live status: Ask Me / Allow All changed anywhere (Desktop, a terminal, a phone).
+    // The runtime's live status: Auto / Ask Me / Allow All changed anywhere (Desktop, a terminal, a phone).
     if (event == "status") permissions.applyStatus(raw)
     val r = ConversationEvents.reduce(_ui.value, event, raw)
     _ui.value = r.state
@@ -234,7 +280,8 @@ class ConversationViewModel(
     // Shown at once, before the chat exists: the welcome and its ideas go away, so nothing invites
     // a second tap while a slow POST /api/chat/threads runs (the vivo made two chats that way).
     _ui.update {
-      it.copy(messages = it.messages + optimistic, agent = Agent.Thinking, live = TurnTrace(), stopping = false, notice = null, error = null)
+      // A new task: the last one's undo offer goes (it stays in /undo list).
+      it.copy(messages = it.messages + optimistic, agent = Agent.Thinking, live = TurnTrace(), stopping = false, notice = null, error = null, undo = null, undoResult = null)
     }
     if (files.isEmpty()) inFlight += text
     try {
@@ -419,10 +466,10 @@ class ConversationViewModel(
     }
   }
 
-  /** Reads Ask Me / Allow All again (the screen appeared, or the app came back). */
+  /** Reads Auto / Ask Me / Allow All again (the screen appeared, or the app came back). */
   fun refreshPermissions() { viewModelScope.launch { permissions.refresh() } }
 
-  /** Ask Me or Allow All, at once; put back with a message when Mercury refuses. */
+  /** Auto, Ask Me or Allow All, at once; put back with a message when Mercury refuses. */
   fun setPermission(mode: sh.mercuryagent.core.PermissionMode) { viewModelScope.launch { permissions.set(mode) } }
 
   /** The model's efforts and which media this Mercury can make, for the composer's sheet. */
