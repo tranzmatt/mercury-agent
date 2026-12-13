@@ -1,12 +1,12 @@
 {
-  "total": 25131,
+  "total": 25154,
   "npm": 17231,
-  "binaries": 4991,
-  "desktop": 2909,
+  "binaries": 4993,
+  "desktop": 2930,
   "desktopByPlatform": {
-    "macos": 887,
-    "windows": 1474,
-    "linux": 548
+    "macos": 894,
+    "windows": 1479,
+    "linux": 557
   },
-  "updatedAt": "2026-12-12T19:12:20.752Z"
+  "updatedAt": "2026-12-13T00:47:44.471Z"
 }
